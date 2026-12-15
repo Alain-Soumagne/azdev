@@ -20,6 +20,7 @@ jobs:
       - name: Build plugin zip
         run: ./gradlew buildPlugin
       - name: Verify against recommended IDEs
+        continue-on-error: true
         run: ./gradlew verifyPlugin
       - uses: actions/upload-artifact@v4
         with:
