@@ -18,7 +18,7 @@ jobs:
           java-version: 25
       - uses: gradle/actions/setup-gradle@v4
       - name: Build plugin zip
-        run: ./gradlew buildPlugin
+        run: ./gradlew buildPlugin -PpluginVersion=$(echo "${GITHUB_REF_NAME}" | sed -n "s/^v//p" | grep . || echo 0.0.0-dev)
       - name: Verify against recommended IDEs
         continue-on-error: true
         run: ./gradlew verifyPlugin
