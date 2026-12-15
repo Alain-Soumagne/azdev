@@ -1,0 +1,63 @@
+package dev.adoreview
+
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.options.BoundConfigurable
+import com.intellij.openapi.ui.DialogPanel
+import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
+import com.intellij.ui.dsl.builder.*
+import javax.swing.JButton
+
+class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
+    private val s = AdoSettings.get()
+    private val passwordField = JBPasswordField()
+    private val output = JBTextArea(16, 80).apply { isEditable = false }
+    private lateinit var modeCombo: com.intellij.openapi.ui.ComboBox<AuthMode>
+    private lateinit var urlField: javax.swing.JTextField
+    private lateinit var userField: javax.swing.JTextField
+
+    override fun createPanel(): DialogPanel = panel {
+        row("Collection URL:") {
+            urlField = textField().columns(COLUMNS_LARGE)
+                .bindText(s.state::collectionUrl)
+                .comment("Example: https://server/tfs/DefaultCollection").component
+        }
+        row("Authentication:") {
+            modeCombo = comboBox(AuthMode.values().toList())
+                .bindItem({ AuthMode.valueOf(s.state.authMode) }, { s.state.authMode = (it ?: AuthMode.WINDOWS_SSO).name })
+                .component
+        }
+        row("User name:") {
+            userField = textField().bindText(s.state::userName).comment("DOMAIN\\user, only for NTLM with credentials").component
+        }
+        row("Password:") {
+            cell(passwordField).columns(COLUMNS_MEDIUM)
+                .onReset { passwordField.text = s.password }
+                .onApply { s.password = String(passwordField.password) }
+                .onIsModified { String(passwordField.password) != s.password }
+        }
+        row {
+            val btn = JButton("Test connection")
+            btn.addActionListener {
+                val url = urlField.text
+                val mode = modeCombo.selectedItem as AuthMode
+                val user = userField.text
+                val pwd = String(passwordField.password)
+                output.text = "Testing..."
+                btn.isEnabled = false
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    val r = AdoClient.test(url, mode, user, pwd)
+                    ApplicationManager.getApplication().invokeLater {
+                        output.text = r.report
+                        output.caretPosition = 0
+                        btn.isEnabled = true
+                    }
+                }
+            }
+            cell(btn)
+        }
+        row { cell(JBScrollPane(output)).align(Align.FILL).comment("Copy this report when reporting a problem (it contains no password).") }
+            .resizableRow()
+    }
+}

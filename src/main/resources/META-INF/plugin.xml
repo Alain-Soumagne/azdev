@@ -1,0 +1,12 @@
+<idea-plugin>
+    <id>dev.adoreview.tfs</id>
+    <name>Azure DevOps Server Review</name>
+    <vendor>adoreview</vendor>
+    <description>Pull request review for on-premises Azure DevOps Server with Windows (NTLM/Kerberos) authentication. Foundation build: connection settings and connection test only.</description>
+    <depends>com.intellij.modules.platform</depends>
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService serviceImplementation="dev.adoreview.AdoSettings"/>
+        <applicationConfigurable parentId="tools" instance="dev.adoreview.AdoConfigurable"
+                                 id="dev.adoreview.settings" displayName="Azure DevOps Server"/>
+    </extensions>
+</idea-plugin>
