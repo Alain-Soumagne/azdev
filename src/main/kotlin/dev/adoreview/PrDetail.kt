@@ -44,7 +44,10 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     private val finish = JButton("Complete", AllIcons.General.ArrowDown)
     private val addPeople = ActionLink("Reviewers") {}
     private var blockers: List<String> = emptyList()
+    private val approvalChip = Chip()
     private val readyChip = Chip()
+    private val status = JPanel().apply { layout = BoxLayout(this, BoxLayout.X_AXIS); isOpaque = false }
+    private var myVote = 0
     private val builds = Column()
 
     private val draftLabel = JBLabel()
@@ -78,7 +81,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         setUpThreads()
         vote.addActionListener {
             popup(vote, 0, vote.height, *listOf(10, 5, -5, -10, 0).map { v ->
-                action(if (v == 0) "Reset vote" else voteLabel(v)) { castVote(v) }
+                action(if (v == 0) "Reset vote" else voteLabel(v), AllIcons.Actions.Checked.takeIf { v != 0 && v == myVote }) { castVote(v) }
             }.toTypedArray())
         }
         checkout.addActionListener { pr?.let { checkoutBranch(project, it.repo, it.sourceBranch) } }
@@ -108,7 +111,10 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         val head = JPanel(BorderLayout(JBUI.scale(8), JBUI.scale(4))).apply {
             border = JBUI.Borders.empty(6, 10, 4, 10)
             add(title, BorderLayout.NORTH)
-            add(meta, BorderLayout.CENTER)
+            add(JPanel(BorderLayout(0, JBUI.scale(4))).apply {
+                add(meta, BorderLayout.NORTH)
+                add(status, BorderLayout.SOUTH)
+            }, BorderLayout.CENTER)
             add(JPanel(BorderLayout()).apply {
                 add(row(vote, finish, checkout, more, gap = 4), BorderLayout.WEST)
                 add(row(people, addPeople), BorderLayout.EAST)
@@ -222,34 +228,51 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             Chip(p.targetBranch, Palette.purple) { BrowserUtil.browse(links.branch(p.repo, p.targetBranch)) }
                 .apply { toolTipText = "Open the branch in TFS" },
         )
-        parts += readyChip
-        if (p.status != "active") parts += Chip(p.status.replaceFirstChar(Char::uppercase), Palette.grey)
-        if (p.isDraft) parts += Chip("Draft", Palette.grey)
-        if (p.hasConflicts) parts += Chip("Merge conflicts", Palette.red)
-        if (p.autoCompleteBy.isNotEmpty()) parts += Chip("Auto-complete", Palette.green)
         meta.add(row(*parts.toTypedArray()))
         meta.revalidate()
         meta.repaint()
+        val states = mutableListOf<Component>(approvalChip, readyChip)
+        if (p.status != "active") states += Chip(p.status.replaceFirstChar(Char::uppercase), Palette.grey)
+        if (p.isDraft) states += Chip("Draft", Palette.grey)
+        if (p.hasConflicts) states += Chip("Merge conflicts", Palette.red)
+        if (p.autoCompleteBy.isNotEmpty()) states += Chip("Auto-complete", Palette.green)
+        status.removeAll()
+        status.add(row(*states.toTypedArray()))
+        status.revalidate()
+        status.repaint()
         people.show(p.reviewers)
         showActions(p)
-        showMyVote(p.reviewers.firstOrNull { it.id == Inbox.get(project).me.id }?.vote ?: 0)
+        showApproval(p.reviewers, p.reviewers.firstOrNull { it.id == Inbox.get(project).me.id }?.vote ?: 0)
     }
 
-    /** The vote button also shows what I voted. */
-    private fun showMyVote(value: Int) {
-        val voted = value != 0
-        vote.text = if (voted) voteLabel(value) else "Vote"
-        vote.icon = when {
-            !voted -> AllIcons.General.ArrowDown
-            value > 0 -> AllIcons.General.InspectionsOK
-            value == -5 -> AllIcons.General.Warning
-            else -> AllIcons.General.Error
+    /** Where the approval stands, apart from the vote button. */
+    private fun showApproval(reviewers: List<Reviewer>, mine: Int) {
+        myVote = mine
+        val me = Inbox.get(project).me.id
+        val votes = reviewers.filter { it.id != me }.map { it.vote to it.name } + (mine to "You")
+        val approved = votes.count { it.first > 0 }
+        val overall = when {
+            votes.any { it.first == -10 } -> -10
+            votes.any { it.first == -5 } -> -5
+            approved > 0 -> 10
+            else -> 0
         }
-        vote.toolTipText = if (voted) "Your vote: ${voteLabel(value)}. Click to change it." else "Vote on this pull request"
-        vote.putClientProperty("JButton.backgroundColor", if (voted) Palette.tint(Palette.vote(value)) else null)
-        vote.putClientProperty("JButton.borderColor", if (voted) Palette.vote(value) else null)
-        vote.revalidate()
-        vote.repaint()
+        val label = when (overall) {
+            0 -> "No approval yet"
+            10 -> "Approved by $approved"
+            else -> voteLabel(overall)
+        }
+        approvalChip.text = label + when {
+            mine == 0 -> ""
+            mine == overall -> " (you)"
+            else -> " \u00b7 you: ${voteLabel(mine).lowercase()}"
+        }
+        approvalChip.color = Palette.vote(overall)
+        approvalChip.toolTipText = votes.filter { it.first != 0 }
+            .joinToString("<br>", "<html>", "</html>") { StringUtil.escapeXmlEntities("${it.second}: ${voteLabel(it.first)}") }
+            .takeIf { votes.any { it.first != 0 } }
+        approvalChip.parent?.revalidate()
+        approvalChip.repaint()
     }
 
     /** A closed pull request has nothing left to vote on or complete. */
@@ -387,7 +410,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         val r = review ?: return
         background(project, "Voting", { AdoApi.current().vote(r.pr, value) }) {
             if (value != 0) r.markReviewed()
-            if (pr?.repo == r.pr.repo && pr?.id == r.pr.id) showMyVote(value)
+            if (pr?.repo == r.pr.repo && pr?.id == r.pr.id) showApproval(r.pr.reviewers, value)
             notify(project, if (value == 0) "Vote removed on !${r.pr.id}" else "Vote saved on !${r.pr.id}: ${voteLabel(value)}")
             refreshInbox()
         }
