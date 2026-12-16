@@ -104,6 +104,13 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
                 detail.show(item.pr)
             }
         }
+        // The menu acts on the selection: a right click selects the pull request under the pointer first.
+        list.addMouseListener(object : java.awt.event.MouseAdapter() {
+            override fun mousePressed(e: java.awt.event.MouseEvent) {
+                val index = list.locationToIndex(e.point)
+                if (javax.swing.SwingUtilities.isRightMouseButton(e) && index >= 0) list.selectedIndex = index
+            }
+        })
         PopupHandler.installPopupMenu(list, com.intellij.openapi.actionSystem.DefaultActionGroup(*listActions()), "AdoReview.List")
 
         add(top, BorderLayout.NORTH)
@@ -145,6 +152,7 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
             action("Compare Branches in TFS", AllIcons.Actions.Diff) {
                 selected()?.let { BrowserUtil.browse(WebLinks.current().compare(it.repo, it.targetBranch, it.sourceBranch)) }
             },
+            action("Show in Branch Graph", AllIcons.Vcs.Branch) { selected()?.let { openGraph(project, it) } },
             action("Checkout Source Branch", AllIcons.Actions.CheckOut) {
                 selected()?.let { checkoutBranch(project, it.repo, it.sourceBranch) }
             },

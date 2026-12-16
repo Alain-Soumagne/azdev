@@ -66,6 +66,10 @@ private const val PAGE = 400
 
 class GraphFile : LightVirtualFile("Branch Graph") {
     init { isWritable = false }
+
+    /** The pull request the graph is limited to, or null for every branch. */
+    var focus: PullRequest? = null
+    var onFocus: () -> Unit = {}
 }
 
 /** The left stripe button: it opens the graph in the editor area, where there is room for it. */
@@ -83,10 +87,12 @@ class GraphToolWindowListener(private val project: Project) : ToolWindowManagerL
     }
 }
 
-fun openGraph(project: Project) {
+fun openGraph(project: Project, focus: PullRequest? = null) {
     val manager = FileEditorManager.getInstance(project)
     val file = manager.openFiles.firstOrNull { it is GraphFile } ?: GraphFile()
+    (file as GraphFile).focus = focus
     manager.openFile(file, true)
+    file.onFocus()
 }
 
 class GraphEditorProvider : FileEditorProvider, DumbAware {
@@ -97,7 +103,7 @@ class GraphEditorProvider : FileEditorProvider, DumbAware {
 }
 
 private class GraphEditor(project: Project, private val file: VirtualFile) : UserDataHolderBase(), FileEditor {
-    private val panel = GraphPanel(project, this)
+    private val panel = GraphPanel(project, file as GraphFile, this)
 
     override fun getComponent(): JComponent = panel
     override fun getPreferredFocusedComponent(): JComponent = panel.table
@@ -153,7 +159,7 @@ private const val MESSAGE_WIDTH = 360
 private const val COLUMN_WIDTH = "adoreview.graph.column."
 private val DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
 
-private class GraphPanel(private val project: Project, parent: Disposable) : JPanel(BorderLayout()) {
+private class GraphPanel(private val project: Project, private val file: GraphFile, parent: Disposable) : JPanel(BorderLayout()) {
     private val inbox = Inbox.get(project)
     private var data = Loaded(emptyList(), emptyList())
     private var limit = PAGE
@@ -186,6 +192,9 @@ private class GraphPanel(private val project: Project, parent: Disposable) : JPa
     }
     val table = JBTable(model)
     private val search = SearchTextField(false)
+    private val focusChip = Chip(color = Palette.blue) { file.focus = null; load() }.apply {
+        toolTipText = "Show all branches again"
+    }
     private val refModel = CollectionListModel<Pair<Ref, String>>()
     private val refList = object : JBList<Pair<Ref, String>>(refModel) {
         override fun getScrollableTracksViewportWidth() = true
@@ -218,7 +227,7 @@ private class GraphPanel(private val project: Project, parent: Disposable) : JPa
         })
         add(JPanel(BorderLayout()).apply {
             border = JBUI.Borders.empty(3, 8)
-            add(row(repositoryBox, search), BorderLayout.WEST)
+            add(row(repositoryBox, search, focusChip), BorderLayout.WEST)
             add(actions, BorderLayout.EAST)
         }, BorderLayout.NORTH)
 
@@ -240,12 +249,32 @@ private class GraphPanel(private val project: Project, parent: Disposable) : JPa
         repositoryBox.addActionListener { load() }
         val stop = inbox.onChange { table.repaint() }
         Disposer.register(parent) { stop() }
+        file.onFocus = ::applyFocus
+        applyFocus()
+    }
+
+    /** Selects the repository of the focused pull request, then reloads. */
+    private fun applyFocus() {
+        repositoryBox.showRepositories(project)
+        file.focus?.let { pr ->
+            GitRemotes.detect(project)[pr.repo]?.let { repositoryBox.selectedItem = it }
+            data = Loaded(emptyList(), emptyList())
+            model.fireTableDataChanged()
+        }
         load()
     }
 
     fun load() {
         repositoryBox.showRepositories(project)
         val current = repository
+        // Another repository was picked: the focused pull request does not apply there.
+        if (file.focus != null && file.focus?.repo != repo) file.focus = null
+        val focus = file.focus
+        focusChip.isVisible = focus != null
+        focus?.let { focusChip.text = "PR #${it.id}: ${it.sourceBranch} → ${it.targetBranch}  ✕" }
+        val remote = current?.remotes?.firstOrNull { r ->
+            r.urls.any { GitRemotes.parse(it, AdoSettings.get().state.collectionUrl) == focus?.repo }
+        }?.name
         if (current == null) {
             table.emptyText.text = "No Git repository in this project"
             return
@@ -254,11 +283,22 @@ private class GraphPanel(private val project: Project, parent: Disposable) : JPa
         val selected = data.commits.getOrNull(table.selectedRow)?.hash
         table.emptyText.text = "Loading..."
         background(project, "Loading the branch graph", {
-            val commits = parseLog(git(project, current, GitCommand.LOG, "--branches", "--remotes", "--tags", "HEAD",
-                "--topo-order", "--decorate=full", "--max-count=$limit", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e"))
             // Every branch and tag, also those older than the commits shown.
-            val refs = parseRefs(git(project, current, GitCommand.FOR_EACH_REF, "--format=$REF_FORMAT",
+            fun readRefs() = parseRefs(git(project, current, GitCommand.FOR_EACH_REF, "--format=$REF_FORMAT",
                 "refs/heads", "refs/remotes", "refs/tags"))
+            var refs = readRefs()
+            var revisions = listOf("--branches", "--remotes", "--tags", "HEAD")
+            if (focus != null) {
+                fun has(branch: String) = refs.any { it.first == Ref(RefKind.REMOTE, "$remote/$branch") }
+                if (!has(focus.sourceBranch)) {
+                    GitFetchSupport.fetchSupport(project).fetchAllRemotes(listOf(current)).throwExceptionIfFailed()
+                    refs = readRefs()
+                }
+                check(has(focus.sourceBranch)) { "Branch ${focus.sourceBranch} no longer exists on the server" }
+                revisions = listOf(focus.sourceBranch, focus.targetBranch).filter(::has).map { "refs/remotes/$remote/$it" }
+            }
+            val commits = parseLog(git(project, current, GitCommand.LOG, *revisions.toTypedArray(),
+                "--topo-order", "--decorate=full", "--max-count=$limit", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e"))
             Loaded(commits, layoutGraph(commits)) to refs
         }) { (loaded, refs) ->
             if (request != requested) return@background
@@ -278,6 +318,13 @@ private class GraphPanel(private val project: Project, parent: Disposable) : JPa
 
     private fun reveal(hash: String) {
         val row = data.commits.indexOfFirst { it.hash == hash }
+        // A branch or tag outside the focused pull request: show everything again to reach it.
+        if (row < 0 && file.focus != null) {
+            file.focus = null
+            sought = hash
+            load()
+            return
+        }
         sought = hash.takeIf { row < 0 && data.commits.size >= limit }
         if (row >= 0) select(row) else if (sought != null) {
             limit *= 2
