@@ -20,7 +20,14 @@ data class PrMemory(
     /** Path of a viewed file to the version that was seen. */
     var viewed: MutableMap<String, String> = mutableMapOf(),
     var drafts: MutableList<Draft> = mutableListOf(),
+    /** Last time this changed or its pull request was seen active. */
+    var touched: Long = 0,
 )
+
+private const val KEEP_MILLIS = 90L * 24 * 3600 * 1000
+
+/** Nothing worth keeping: no unpublished comment, and the pull request has been gone for a long time. */
+fun expired(memory: PrMemory, now: Long) = memory.drafts.isEmpty() && memory.touched > 0 && now - memory.touched > KEEP_MILLIS
 
 /** Saved in the workspace file of the project, never shared with the repository. */
 @Service(Service.Level.PROJECT)
@@ -47,7 +54,29 @@ class ReviewStore : PersistentStateComponent<ReviewStore.State> {
 
     @Synchronized
     fun save(pr: PullRequest) {
+        memory(pr).touched = System.currentTimeMillis()
         state.memories[key(pr)] = gson.toJson(memory(pr))
+    }
+
+    /** Drops what is left of long closed pull requests of [repos]. Call only with the complete list of [active] ones. */
+    @Synchronized
+    fun purge(repos: Set<RepoRef>, active: List<PullRequest>, now: Long = System.currentTimeMillis()) {
+        val alive = active.map(::key).toSet()
+        for ((key, json) in state.memories.toMap()) {
+            if (repos.none { key.substringBeforeLast('/') == it.toString() }) continue
+            val memory = cache[key] ?: runCatching { gson.fromJson(json, PrMemory::class.java) }.getOrNull() ?: continue
+            when {
+                expired(memory, now) && key !in alive -> {
+                    state.memories.remove(key)
+                    cache.remove(key)
+                }
+                // Count from the last time it was seen, also for entries saved before this date existed.
+                key in alive || memory.touched == 0L -> {
+                    memory.touched = now
+                    state.memories[key] = gson.toJson(memory)
+                }
+            }
+        }
     }
 
     private fun key(pr: PullRequest) = "${pr.repo}/${pr.id}"

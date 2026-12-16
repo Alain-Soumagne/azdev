@@ -17,10 +17,11 @@ jobs:
           distribution: temurin
           java-version: 25
       - uses: gradle/actions/setup-gradle@v4
+      - name: Run tests
+        run: ./gradlew test
       - name: Build plugin zip
         run: ./gradlew buildPlugin -PpluginVersion=$(echo "${GITHUB_REF_NAME}" | sed -n "s/^v//p" | grep . || echo 0.0.0-dev)
       - name: Verify against recommended IDEs
-        continue-on-error: true
         run: ./gradlew verifyPlugin
       - uses: actions/upload-artifact@v4
         with:

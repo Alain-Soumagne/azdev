@@ -27,8 +27,6 @@ import git4idea.commands.GitCommand
 import git4idea.fetch.GitFetchSupport
 import git4idea.repo.GitRemote
 import git4idea.repo.GitRepository
-import git4idea.repo.GitRepositoryChangeListener
-import git4idea.repo.GitRepositoryManager
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.event.HierarchyEvent
@@ -47,10 +45,9 @@ fun parseTags(output: String) = output.lineSequence().map { it.split('\u0000') }
 
 /** The tags of the repository, highest version first, and a quick way to add one. */
 class TagsPanel(private val project: Project, parent: Disposable) : JPanel(BorderLayout()) {
-    private val repositories = GitRepositoryManager.getInstance(project).repositories
-    private val repositoryBox = ComboBox(repositories.toTypedArray()).apply {
+    private val repositoryBox = ComboBox<GitRepository>().apply {
         renderer = com.intellij.ui.dsl.listCellRenderer.textListCellRenderer("") { it.root.name }
-        isVisible = repositories.size > 1
+        showRepositories(project)
     }
     private val repository: GitRepository? get() = repositoryBox.selectedItem as GitRepository?
     private val remote: GitRemote?
@@ -74,7 +71,7 @@ class TagsPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         })
         list.cellRenderer = object : ColoredListCellRenderer<Tag>() {
             override fun customizeCellRenderer(l: JList<out Tag>, tag: Tag, index: Int, selected: Boolean, hasFocus: Boolean) {
-                icon = AllIcons.Nodes.Tag
+                icon = Icons.Tag
                 ipad = JBUI.insets(3, 4)
                 append(tag.name, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
                 append("   ${tag.commit}  ${tag.date}   ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
@@ -108,9 +105,10 @@ class TagsPanel(private val project: Project, parent: Disposable) : JPanel(Borde
         add(JBScrollPane(list).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
 
         repositoryBox.addActionListener { load() }
-        project.messageBus.connect(parent).subscribe(GitRepository.GIT_REPO_CHANGE, GitRepositoryChangeListener {
-            ApplicationManager.getApplication().invokeLater({ if (isShowing) load() }, project.disposed)
-        })
+        onRepositoriesChanged(project, parent) {
+            repositoryBox.showRepositories(project)
+            if (isShowing) load()
+        }
         // Tags made elsewhere do not always notify: read them again each time the tab is shown.
         addHierarchyListener { if (it.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && isShowing) load() }
     }

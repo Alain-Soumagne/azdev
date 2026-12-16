@@ -17,6 +17,7 @@
         <fileEditorProvider implementation="dev.adoreview.ReviewEditorProvider"/>
         <fileEditorProvider implementation="dev.adoreview.GraphEditorProvider"/>
         <diff.DiffExtension implementation="dev.adoreview.CommentDiffExtension"/>
+        <postStartupActivity implementation="dev.adoreview.StartTracking"/>
     </extensions>
     <projectListeners>
         <listener class="dev.adoreview.GraphToolWindowListener" topic="com.intellij.openapi.wm.ex.ToolWindowManagerListener"/>
@@ -25,7 +26,7 @@
         <action id="adoreview.AddComment" class="dev.adoreview.AddCommentAction" icon="AllIcons.General.Add"
                 text="Add PR Comment" description="Comment the current line or the selected lines">
             <add-to-group group-id="Diff.EditorPopupMenu" anchor="first"/>
-            <keyboard-shortcut keymap="$default" first-keystroke="alt shift C"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift D"/>
         </action>
         <action id="adoreview.CommentWithCode" class="dev.adoreview.CommentWithCodeAction" icon="AllIcons.Actions.Edit"
                 text="Add PR Comment with This Code" description="Start a comment with the selected lines, to correct them">

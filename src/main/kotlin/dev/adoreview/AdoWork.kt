@@ -1,5 +1,6 @@
 package dev.adoreview
 
+import java.net.URLEncoder
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 
@@ -42,8 +43,16 @@ fun AdoApi.myWorkItems(project: String): List<WorkItem> {
     val ids = call("POST", "${project(project)}/wit/wiql?\$top=200", json("query" to query))
         .objects("workItems").map { it.int("id") }.take(200)
     val byId = workItemsById(ids).associateBy { it.id }
-    return ids.mapNotNull(byId::get)
+    // A custom process names its final states as it likes: their category says they are over.
+    val over = byId.values.map { it.type }.distinct().associateWith { finalStates(project, it) }
+    return ids.mapNotNull(byId::get).filter { it.state !in over[it.type].orEmpty() }
 }
+
+private fun AdoApi.finalStates(project: String, type: String): Set<String> = runCatching {
+    val name = URLEncoder.encode(type, "UTF-8").replace("+", "%20")
+    call("GET", "${project(project)}/wit/workitemtypes/$name/states").objects("value")
+        .filter { it.str("category") in setOf("Completed", "Removed") }.map { it.str("name") }.toSet()
+}.getOrDefault(emptySet())
 
 fun AdoApi.linkWorkItem(p: PullRequest, id: Int) {
     val link = json(

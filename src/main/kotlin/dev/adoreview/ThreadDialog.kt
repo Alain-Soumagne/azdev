@@ -1,5 +1,6 @@
 package dev.adoreview
 
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.components.JBLabel
@@ -18,14 +19,14 @@ class ThreadDialog(private val project: Project, private val review: Review, pri
     private val reply = JBTextArea(4, 70).apply { lineWrap = true; wrapStyleWord = true }
 
     init {
-        title = "Discussion (${thread.status})"
+        title = "Discussion (${statusLabel(thread.status)})"
         init()
     }
 
     override fun createCenterPanel(): JComponent {
         val history = VerticalBox().apply {
             thread.comments.forEach { comment ->
-                add(JBLabel("${comment.author}  ${comment.date.take(16).replace('T', ' ')}").apply {
+                add(JBLabel("${comment.author}  ${ago(comment.date)}").apply {
                     font = JBUI.Fonts.label().asBold()
                     border = JBUI.Borders.emptyTop(8)
                 })
@@ -46,28 +47,55 @@ class ThreadDialog(private val project: Project, private val review: Review, pri
 
     override fun getPreferredFocusedComponent() = reply
 
+    private var sending = false
+    private var replied = false
+    private val actions = mutableListOf<Action>()
+
+    private fun setSending(value: Boolean) {
+        sending = value
+        reply.isEditable = !value
+        (actions + cancelAction).forEach { it.isEnabled = !value }
+    }
+
+    /** The dialog stays open, with the text, until the server accepted it. */
+    private fun send(title: String, action: AdoApi.() -> Unit) {
+        setSending(true)
+        review.update(title, done = { if (!isDisposed) close(OK_EXIT_CODE) }, failed = { setSending(false) }, action = action)
+    }
+
+    private fun typed() = storeMentions(reply.text.trim(), review.people())
+
     override fun createActions(): Array<Action> {
-        val send = object : DialogWrapperAction("Reply") {
+        actions += object : DialogWrapperAction("Reply") {
             override fun doAction(e: ActionEvent?) {
-                val text = reply.text.trim()
+                val text = typed()
                 if (text.isEmpty()) return
-                review.update("Replying") { reply(review.pr, thread, text) }
-                close(OK_EXIT_CODE)
+                send("Replying") { reply(review.pr, thread, text) }
             }
         }
-        val toggle = object : DialogWrapperAction(if (thread.isResolved) "Reactivate" else "Resolve") {
+        actions += object : DialogWrapperAction(if (thread.isResolved) "Reactivate" else "Resolve") {
             override fun doAction(e: ActionEvent?) {
-                val text = reply.text.trim()
+                val text = typed()
                 val status = if (thread.isResolved) "active" else "fixed"
-                review.update("Updating discussion") {
-                    if (text.isNotEmpty()) reply(review.pr, thread, text)
+                send("Updating discussion") {
+                    // Trying again after the status failed must not post the reply twice.
+                    if (text.isNotEmpty() && !replied) {
+                        reply(review.pr, thread, text)
+                        replied = true
+                    }
                     setStatus(review.pr, thread, status)
                 }
-                close(OK_EXIT_CODE)
             }
         }
         cancelAction.putValue(Action.NAME, "Close")
-        return arrayOf(send, toggle, cancelAction)
+        return (actions + cancelAction).toTypedArray()
+    }
+
+    override fun doCancelAction() {
+        if (sending) return
+        if (reply.text.isNotBlank() && !replied && Messages.showYesNoDialog(project, "Discard the text you typed?",
+                "Unsaved Reply", "Discard", "Keep Writing", Messages.getWarningIcon()) != Messages.YES) return
+        super.doCancelAction()
     }
 }
 

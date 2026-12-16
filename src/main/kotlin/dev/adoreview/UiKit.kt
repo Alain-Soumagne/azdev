@@ -1,5 +1,9 @@
 package dev.adoreview
 
+import com.intellij.util.IconUtil
+import com.intellij.openapi.util.IconLoader
+import javax.swing.Icon
+import java.awt.FontMetrics
 import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.actionSystem.*
 import com.intellij.openapi.ide.CopyPasteManager
@@ -86,15 +90,17 @@ fun paintAvatar(g: Graphics2D, name: String, x: Int, y: Int, size: Int, vote: In
 }
 
 /** Draws a rounded label at [x], centred on [middle]; returns its width. */
-fun paintChip(g: Graphics2D, text: String, color: Color, x: Int, middle: Int): Int {
+fun paintChip(g: Graphics2D, text: String, color: Color, x: Int, middle: Int, icon: Icon? = null): Int {
     g.font = JBUI.Fonts.smallFont()
     val metrics = g.fontMetrics
-    val width = metrics.stringWidth(text) + JBUI.scale(12)
+    val lead = icon?.let { it.iconWidth + JBUI.scale(3) } ?: 0
+    val width = lead + metrics.stringWidth(text) + JBUI.scale(12)
     val height = metrics.height + JBUI.scale(2)
     g.color = Palette.tint(color)
     g.fillRoundRect(x, middle - height / 2, width, height, height, height)
     g.color = color
-    g.drawString(text, x + JBUI.scale(6), middle - metrics.height / 2 + metrics.ascent)
+    icon?.paintIcon(null, g, x + JBUI.scale(5), middle - icon.iconHeight / 2)
+    g.drawString(text, x + JBUI.scale(6) + lead, middle - metrics.height / 2 + metrics.ascent)
     return width
 }
 
@@ -102,8 +108,9 @@ fun chipWidth(component: Component, text: String) =
     component.getFontMetrics(JBUI.Fonts.smallFont()).stringWidth(text) + JBUI.scale(12)
 
 /** Cuts [text] with an ellipsis so that it fits in [width] with the current font. */
-fun fit(g: Graphics, text: String, width: Int): String {
-    val metrics = g.fontMetrics
+fun fit(g: Graphics, text: String, width: Int): String = fit(g.fontMetrics, text, width)
+
+fun fit(metrics: FontMetrics, text: String, width: Int): String {
     if (metrics.stringWidth(text) <= width) return text
     var end = text.length
     while (end > 0 && metrics.stringWidth(text.substring(0, end) + "…") > width) end--
@@ -216,4 +223,10 @@ fun tfsMenu(repo: () -> RepoRef?): AnAction {
     page("Work items") { workItems(it) }
     page("Boards") { boards(it) }
     return group
+}
+
+object Icons {
+    @JvmField val Tag: Icon = IconLoader.getIcon("/icons/tag.svg", Icons::class.java)
+    /** Small enough to sit inside a label of the graph. */
+    @JvmField val ChipTag: Icon = IconUtil.scale(Tag, null, 0.75f)
 }

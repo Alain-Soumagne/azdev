@@ -76,3 +76,26 @@ fun parseLog(output: String): List<Commit> = output.split('\u001e').mapNotNull {
     }
     Commit(f[0], f[1].split(' ').filter { it.isNotEmpty() }, f[2], f[3].toLongOrNull() ?: 0, refs, f[5])
 }
+
+/** A second line per ref gives the commit an annotated tag names, marked with ^{}; it is empty for the others. */
+const val REF_FORMAT = "%(objectname) %(refname)%0a%(*objectname) %(refname)^{}"
+
+/** Branches and tags from `git for-each-ref --format=REF_FORMAT`, each with the commit it points to. */
+fun parseRefs(output: String): List<Pair<Ref, String>> {
+    val found = linkedMapOf<Ref, String>()
+    for (line in output.lineSequence()) {
+        val hash = line.substringBefore(' ')
+        val full = line.substringAfter(' ', "").trim()
+        if (hash.isEmpty()) continue
+        val name = full.removeSuffix("^{}")
+        val ref = when {
+            name.startsWith("refs/heads/") -> Ref(RefKind.LOCAL, name.removePrefix("refs/heads/"))
+            name.startsWith("refs/remotes/") && !name.endsWith("/HEAD") -> Ref(RefKind.REMOTE, name.removePrefix("refs/remotes/"))
+            name.startsWith("refs/tags/") -> Ref(RefKind.TAG, name.removePrefix("refs/tags/"))
+            else -> continue
+        }
+        found[ref] = hash
+    }
+    val order = listOf(RefKind.LOCAL, RefKind.REMOTE, RefKind.TAG)
+    return found.toList().sortedWith(compareBy<Pair<Ref, String>> { order.indexOf(it.first.kind) }.thenBy { it.first.name.lowercase() })
+}

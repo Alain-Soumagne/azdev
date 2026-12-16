@@ -92,8 +92,34 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         component.parent?.revalidate()
     }
 
+    /** The unpublished comment being rewritten: it stays stored until the new version is saved. */
+    private var replacing: Draft? = null
+    private var editOriginal = ""
+
+    private fun Document.all() = getText(0, length)
+
+    private fun draftDirty(): Boolean {
+        val original = replacing?.let { showMentions(it.text, review.people()) }.orEmpty()
+        return draftText.all().isNotBlank() && draftText.all().trim() != original.trim()
+    }
+
+    private fun editDirty() = editing != null && editText.all() != editOriginal
+
+    /** A comment, reply or correction typed here and not saved yet. */
+    fun hasUnsentText() = draftDirty() || editDirty() || replies.values.any { it.all().isNotBlank() }
+
+    private fun confirmDiscard() = Messages.showYesNoDialog(project, "Discard the text you typed?", "Unsaved Comment",
+        "Discard", "Keep Writing", Messages.getWarningIcon()) == Messages.YES
+
+    private fun cancelDraft() {
+        if (draftDirty() && !confirmDiscard()) return
+        endDraft()
+        render()
+    }
+
     /** The comment being written is added or cancelled. */
     private fun endDraft() {
+        replacing = null
         draft = null
         draftText = newDocument()
         if (wasHidden && AdoSettings.get().state.recloseComments) asked = false
@@ -199,7 +225,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
                 val index = indexOfFirst { (it.anchor?.startLine ?: 0) > (card.anchor?.startLine ?: 0) }
                 add(if (index < 0) size else index, card)
             }
-            review.draftsOf(change).forEach { insert(Card(it.anchor, null, pendingCard(it), it)) }
+            review.draftsOf(change).filterNot { draft != null && it === replacing }.forEach { insert(Card(it.anchor, null, pendingCard(it), it)) }
             draft?.let { insert(Card(it, null, draftCard(it))) }
         }
         canvas.removeAll()
@@ -312,9 +338,11 @@ class ReviewPane(private val project: Project, private val review: Review, priva
                         card.add(links("Apply suggestion" to { applyToLocal(project, review, change, anchor, suggested) }))
                     }
                     if (focused && comment.authorId == review.me.id) card.add(links(
-                        "Edit" to {
+                        "Edit" to edit@{
+                            if (editDirty() && !confirmDiscard()) return@edit
                             editing = comment.id
-                            editText = newDocument().apply { insertString(0, showMentions(comment.content, people), null) }
+                            editOriginal = showMentions(comment.content, people)
+                            editText = newDocument().apply { insertString(0, editOriginal, null) }
                             render()
                         },
                         "Delete" to {
@@ -354,7 +382,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
                 "Open in TFS" to { BrowserUtil.browse(url) },
             ))
         }
-        clickable(card) { if (!focused) { draft = null; editing = null; select(thread.id) } }
+        clickable(card) { if (!focused) { draft = null; select(thread.id) } }
         return card
     }
 
@@ -370,7 +398,11 @@ class ReviewPane(private val project: Project, private val review: Review, priva
                 editComment(review.pr, thread, comment, changed)
             }
         }
-        cancel.addActionListener { editing = null; render() }
+        cancel.addActionListener {
+            if (editDirty() && !confirmDiscard()) return@addActionListener
+            editing = null
+            render()
+        }
         add(body)
         add(buttons(save, cancel))
     }
@@ -390,9 +422,12 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         markdownViews(showMentions(pending.text, review.people())).forEach(card::add)
         card.add(links(
             "Publish now" to { review.publish(listOf(pending)) },
-            "Edit" to {
-                draftText = newDocument().apply { insertString(0, showMentions(pending.text, review.people()), null) }
-                review.removeDraft(pending)
+            "Edit" to edit@{
+                if (replacing !== pending) {
+                    if (draftDirty() && !confirmDiscard()) return@edit
+                    draftText = newDocument().apply { insertString(0, showMentions(pending.text, review.people()), null) }
+                    replacing = pending
+                }
                 startDraft(pending.anchor)
             },
             "Delete" to { review.removeDraft(pending) },
@@ -430,8 +465,10 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         later.addActionListener {
             val text = storeMentions(body.text.trim(), review.people())
             if (text.isEmpty() || sending) return@addActionListener
+            val previous = replacing
             endDraft()
             review.addDraft(change, anchor, text)
+            previous?.let(review::removeDraft)
         }
         fun submit() {
             val text = storeMentions(body.text.trim(), review.people())
@@ -439,20 +476,27 @@ class ReviewPane(private val project: Project, private val review: Review, priva
             sending = true
             send.isEnabled = false
             // The text stays in the card until the server accepted it.
-            review.update("Posting comment", done = { sending = false; endDraft() }, failed = { sending = false; render() }) {
+            val previous = replacing
+            val done = {
+                sending = false
+                endDraft()
+                previous?.let(review::removeDraft)
+                Unit
+            }
+            review.update("Posting comment", done = done, failed = { sending = false; render() }) {
                 createThread(review.pr, text, review.iteration, change, anchor)
             }
         }
         send.addActionListener { submit() }
         DumbAwareAction.create { submit() }.registerCustomShortcutSet(CommonShortcuts.getCtrlEnter(), body)
-        DumbAwareAction.create { endDraft(); render() }.registerCustomShortcutSet(CommonShortcuts.ESCAPE, body)
+        DumbAwareAction.create { cancelDraft() }.registerCustomShortcutSet(CommonShortcuts.ESCAPE, body)
         card.add(body)
         card.add(buttons(later, send))
         val extra = mutableListOf<Pair<String, () -> Unit>>(
             "@ Mention" to { mention(body, review.people()) },
             "Insert code" to { insertCode(body) })
         if (anchor.rightSide) extra += "Suggest a change" to { suggest(body, anchor) }
-        extra += "Cancel" to { endDraft(); render() }
+        extra += "Cancel" to ::cancelDraft
         card.add(links(*extra.toTypedArray()))
         return card
     }

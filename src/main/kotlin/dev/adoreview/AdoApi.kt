@@ -77,8 +77,16 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
         return if (r.body.isBlank()) JsonObject() else JsonParser.parseString(r.body).asJsonObject
     }
 
-    fun activePullRequests(repo: RepoRef): List<PullRequest> =
-        call("GET", "${git(repo)}/pullrequests?searchCriteria.status=active&\$top=200").objects("value").map { toPr(repo, it) }
+    fun activePullRequests(repo: RepoRef): List<PullRequest> {
+        val all = mutableListOf<PullRequest>()
+        do {
+            val page = call("GET", "${git(repo)}/pullrequests?searchCriteria.status=active&\$top=200&\$skip=${all.size}")
+                .objects("value").map { toPr(repo, it) }
+            all += page
+            // The second limit stops a server that would ignore $skip.
+        } while (page.size == 200 && all.size < 2000)
+        return all.distinctBy { it.id }
+    }
 
     private fun toPr(repo: RepoRef, o: JsonObject) = PullRequest(
         repo, o.int("pullRequestId"), o.str("title"), o.str("description"), o.obj("createdBy")?.str("displayName").orEmpty(),
@@ -218,7 +226,7 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
     internal fun workItemsById(ids: List<Int>): List<WorkItem> {
         if (ids.isEmpty()) return emptyList()
         return call("GET", "$base/_apis/wit/workitems?ids=${ids.joinToString(",")}" +
-                "&fields=System.Title,System.State,System.WorkItemType").objects("value").map {
+                "&fields=System.Title,System.State,System.WorkItemType&errorPolicy=Omit").objects("value").map {
             val fields = it.obj("fields")
             WorkItem(it.int("id"), fields?.str("System.WorkItemType").orEmpty(), fields?.str("System.Title").orEmpty(),
                 fields?.str("System.State").orEmpty())
@@ -247,12 +255,14 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
     }
 
     companion object {
-        private var cached: Pair<String, AdoApi>? = null
-        private var session: AdoSession? = null
+        private class Client(val key: String, val api: AdoApi, val session: AdoSession)
+
+        /** One connection for what the user asks for, one for the refresh: a click never waits behind it. */
+        private val clients = mutableMapOf<Boolean, Client>()
 
         /** Client for the current settings. Reads the password store: call from a background thread. */
         @Synchronized
-        fun current(): AdoApi {
+        fun current(background: Boolean = false): AdoApi {
             val settings = AdoSettings.get()
             val url = settings.state.collectionUrl.trim().trimEnd('/')
             if (url.isEmpty()) throw AdoException("Set the collection URL in Settings > Tools > Azure DevOps Server.")
@@ -260,17 +270,16 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
             val user = settings.state.userName
             val password = if (mode == AuthMode.NTLM_CREDENTIALS) settings.password else ""
             val key = listOf(url, mode.name, user, password.hashCode().toString()).joinToString("\n")
-            cached?.takeIf { it.first == key }?.let { return it.second }
-            session?.close()
-            val s = AdoSession(URI(url), mode, user, password).also { session = it }
-            return AdoApi(url, s::send).also { cached = key to it }
+            clients[background]?.takeIf { it.key == key }?.let { return it.api }
+            clients[background]?.session?.close()
+            val session = AdoSession(URI(url), mode, user, password)
+            return AdoApi(url, session::send).also { clients[background] = Client(key, it, session) }
         }
 
         @Synchronized
         fun reset() {
-            cached = null
-            session?.close()
-            session = null
+            clients.values.forEach { it.session.close() }
+            clients.clear()
         }
     }
 }
@@ -279,4 +288,4 @@ internal fun JsonObject.str(name: String): String = get(name)?.takeIf { it.isJso
 internal fun JsonObject.int(name: String): Int = get(name)?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
 internal fun JsonObject.obj(name: String): JsonObject? = get(name)?.takeIf { it.isJsonObject }?.asJsonObject
 internal fun JsonObject.objects(name: String): List<JsonObject> =
-    get(name)?.takeIf { it.isJsonArray }?.asJsonArray?.map { it.asJsonObject }.orEmpty()
+    get(name)?.takeIf { it.isJsonArray }?.asJsonArray?.filter { it.isJsonObject }?.map { it.asJsonObject }.orEmpty()

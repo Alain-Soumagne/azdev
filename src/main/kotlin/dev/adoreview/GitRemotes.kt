@@ -1,5 +1,12 @@
 package dev.adoreview
 
+import javax.swing.DefaultComboBoxModel
+import git4idea.repo.GitRepositoryChangeListener
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.Disposable
+import com.intellij.dvcs.repo.VcsRepositoryMappingListener
+import com.intellij.dvcs.repo.VcsRepositoryManager
 import com.intellij.openapi.project.Project
 import git4idea.repo.GitRepository
 import git4idea.repo.GitRepositoryManager
@@ -34,4 +41,21 @@ object GitRemotes {
         }
         return found
     }
+}
+
+/** Git repositories are mapped and read after the project opens: [handler] runs on the UI thread on each change. */
+fun onRepositoriesChanged(project: Project, parent: Disposable, handler: () -> Unit) {
+    fun later() = ApplicationManager.getApplication().invokeLater({ handler() }, project.disposed)
+    val connection = project.messageBus.connect(parent)
+    connection.subscribe(GitRepository.GIT_REPO_CHANGE, GitRepositoryChangeListener { later() })
+    connection.subscribe(VcsRepositoryManager.VCS_REPOSITORY_MAPPING_UPDATED, VcsRepositoryMappingListener { later() })
+}
+
+/** Lists the repositories the project has now, keeping the selected one. */
+fun ComboBox<GitRepository>.showRepositories(project: Project) {
+    val now = GitRepositoryManager.getInstance(project).repositories
+    if (now == (0 until itemCount).map(::getItemAt)) return
+    val previous = selectedItem
+    model = DefaultComboBoxModel(now.toTypedArray()).apply { if (previous in now) selectedItem = previous }
+    isVisible = now.size > 1
 }

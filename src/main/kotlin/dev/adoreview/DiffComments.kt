@@ -1,5 +1,6 @@
 package dev.adoreview
 
+import com.intellij.openapi.ui.Messages
 import com.intellij.diff.DiffContentFactory
 import com.intellij.diff.DiffContext
 import com.intellij.diff.DiffExtension
@@ -49,7 +50,12 @@ private val PANE_OWNER = Key.create<ReviewEditor>("adoreview.diff.owner")
 /** Opens the diff of one file in an editor tab, with the comments column on its right. */
 fun openDiff(project: Project, review: Review, change: Change, threadId: Int? = null) {
     val manager = FileEditorManager.getInstance(project)
-    manager.openFiles.filterIsInstance<ReviewFile>().firstOrNull { it.review === review && it.change == change }?.let {
+    val open = manager.openFiles.filterIsInstance<ReviewFile>().filter {
+        it.review.pr.repo == review.pr.repo && it.review.pr.id == review.pr.id && it.change.path == change.path
+    }
+    val (current, stale) = open.partition { it.review === review && it.change == change }
+    stale.filterNot(manager::hasUnsentText).forEach(manager::closeFile)
+    current.firstOrNull()?.let {
         it.thread = threadId
         manager.openFile(it, true).filterIsInstance<ReviewEditor>().firstOrNull()?.showThread()
         return
@@ -74,6 +80,27 @@ fun openDiff(project: Project, review: Review, change: Change, threadId: Int? = 
         }
         manager.openFile(ReviewFile(review, change, left, right).also { it.thread = threadId }, true)
     }
+}
+
+private fun FileEditorManager.hasUnsentText(file: ReviewFile) =
+    getEditors(file).filterIsInstance<ReviewEditor>().any { it.hasUnsentText }
+
+/** After new code arrived, reopens the diffs that still show the old one. */
+fun refreshTabs(project: Project, review: Review) {
+    val manager = FileEditorManager.getInstance(project)
+    var kept = false
+    manager.openFiles.filterIsInstance<ReviewFile>()
+        .filter { it.review !== review && it.review.pr.repo == review.pr.repo && it.review.pr.id == review.pr.id }
+        .forEach { file ->
+            if (manager.hasUnsentText(file)) {
+                kept = true
+                return@forEach
+            }
+            val selected = file in manager.selectedFiles
+            manager.closeFile(file)
+            if (selected) review.changes.firstOrNull { it.path == file.change.path }?.let { openDiff(project, review, it) }
+        }
+    if (kept) notify(project, "!${review.pr.id} changed. Finish your comment, then open the file again to see the new code.")
 }
 
 private fun closeTabs(project: Project, pr: PullRequest) {
@@ -162,6 +189,8 @@ private class ReviewEditor(private val project: Project, private val file: Revie
 
     fun step(direction: Int) = pane.step(direction)
 
+    val hasUnsentText get() = pane.hasUnsentText()
+
     var commentsShown: Boolean
         get() = pane.shown
         set(value) { pane.shown = value }
@@ -169,6 +198,9 @@ private class ReviewEditor(private val project: Project, private val file: Revie
     fun viewedAndNext() {
         val review = file.review
         val change = file.change
+        if (pane.hasUnsentText() && Messages.showYesNoDialog(project,
+                "You have an unsent comment on this file. It is lost if you leave it.", "Mark Viewed and Next",
+                "Leave Anyway", "Keep Writing", Messages.getWarningIcon()) != Messages.YES) return
         review.setViewed(change, true)
         if (closeIfAllViewed(project, review)) return
         val files = review.changes.sortedBy { it.path }

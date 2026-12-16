@@ -5,15 +5,15 @@ import com.intellij.openapi.project.Project
 /** The pull request being reviewed, with everything loaded from the server. */
 class Review(
     val project: Project,
-    val pr: PullRequest,
-    val iteration: Iteration,
+    var pr: PullRequest,
+    var iteration: Iteration,
     var changes: List<Change>,
     var threads: List<CommentThread>,
     /** When set, only what changed since this push is shown. */
-    val since: Iteration? = null,
+    var since: Iteration? = null,
     /** The last push this user reviewed, when newer ones exist. */
-    val reviewedBefore: Iteration? = null,
-    val me: Person = Person("", ""),
+    var reviewedBefore: Iteration? = null,
+    var me: Person = Person("", ""),
 ) {
     private val listeners = mutableListOf<() -> Unit>()
     private val memory get() = ReviewStore.get(project).memory(pr)
@@ -24,6 +24,22 @@ class Review(
     }
 
     fun changed() = listeners.toList().forEach { it() }
+
+    /** True when the diffs of [other] show the same code as these. */
+    fun sameContent(other: Review) = iteration.sourceCommit == other.iteration.sourceCommit &&
+            iteration.baseCommit == other.iteration.baseCommit && since?.sourceCommit == other.since?.sourceCommit
+
+    /** Takes what a reload read, so that the tabs already open stay up to date. */
+    fun absorb(other: Review) {
+        pr = other.pr
+        iteration = other.iteration
+        since = other.since
+        reviewedBefore = other.reviewedBefore
+        me = other.me
+        changes = other.changes
+        threads = other.threads
+        changed()
+    }
 
     private fun saved() {
         ReviewStore.get(project).save(pr)

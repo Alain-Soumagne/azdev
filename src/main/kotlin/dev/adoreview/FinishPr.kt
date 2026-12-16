@@ -55,7 +55,8 @@ private class CompleteDialog(
     }
 }
 
-private class AddReviewerDialog(private val project: Project) : DialogWrapper(project) {
+/** [present] are already reviewers: adding one again would reset their vote. */
+private class AddReviewerDialog(private val project: Project, private val present: Set<String>) : DialogWrapper(project) {
     private val field = JBTextField(30)
     private val model = CollectionListModel<Person>()
     private val list = JBList(model).apply { cellRenderer = textListCellRenderer { it?.name.orEmpty() } }
@@ -76,9 +77,10 @@ private class AddReviewerDialog(private val project: Project) : DialogWrapper(pr
         model.removeAll()
         background(project, "Searching people", { AdoApi.current().searchPeople(text) },
             failed = { list.emptyText.text = "Search failed, see the notification" }) {
-            model.replaceAll(it)
-            list.emptyText.text = "Nobody found"
-            if (it.isNotEmpty()) list.selectedIndex = 0
+            val others = it.filter { person -> person.id !in present }
+            model.replaceAll(others)
+            list.emptyText.text = if (it.isEmpty()) "Nobody found" else "Already a reviewer"
+            if (others.isNotEmpty()) list.selectedIndex = 0
         }
     }
 
@@ -153,7 +155,7 @@ fun finishActions(
 /** "Add" and "Remove" entries for the reviewers. */
 fun reviewerActions(project: Project, pr: PullRequest, done: () -> Unit): Array<AnAction> {
     val add = action("Add Reviewer...", AllIcons.General.Add) {
-        val dialog = AddReviewerDialog(project)
+        val dialog = AddReviewerDialog(project, pr.reviewers.map { it.id }.toSet())
         if (!dialog.showAndGet()) return@action
         val person = dialog.person ?: return@action
         val required = dialog.isRequired

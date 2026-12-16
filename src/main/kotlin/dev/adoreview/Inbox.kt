@@ -65,6 +65,9 @@ class Inbox(private val project: Project) : Disposable {
     private var loaded = false
     private var lastRun = 0L
     private var again = false
+
+    /** The repositories the last load looked at. */
+    @Volatile private var attempted: Set<RepoRef> = emptySet()
     private val timer = AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay({
         val minutes = AdoSettings.get().state.refreshMinutes
         if (minutes > 0 && loaded && System.currentTimeMillis() - lastRun >= minutes * 60_000L) {
@@ -73,7 +76,15 @@ class Inbox(private val project: Project) : Disposable {
         }
     }, 30, 30, TimeUnit.SECONDS)
 
-    fun onChange(listener: () -> Unit) { listeners += listener }
+    init {
+        onRepositoriesChanged(project, this) { if (GitRemotes.detect(project).keys != attempted) refresh() }
+    }
+
+    /** Returns what stops the listening. */
+    fun onChange(listener: () -> Unit): () -> Unit {
+        listeners += listener
+        return { listeners -= listener }
+    }
 
     private fun changed() = listeners.toList().forEach { it() }
 
@@ -113,8 +124,9 @@ class Inbox(private val project: Project) : Disposable {
 
     private fun load(): Loaded {
         val found = GitRemotes.detect(project)
+        attempted = found.keys.toSet()
         if (found.isEmpty()) return Loaded(found, me, emptyList(), emptyList())
-        val api = AdoApi.current()
+        val api = AdoApi.current(background = true)
         val who = api.me()
         val store = ReviewStore.get(project)
         val errors = mutableListOf<String>()
@@ -128,6 +140,7 @@ class Inbox(private val project: Project) : Disposable {
             val threads = if (index < 60) runCatching { api.threads(pr) }.getOrNull() else null
             InboxItem(pr, sectionOf(pr, who.id, updated), threads?.count { !it.isResolved } ?: -1, updated, threads.orEmpty())
         }
+        if (errors.isEmpty()) store.purge(found.keys, prs)
         return Loaded(found, who, items, errors)
     }
 

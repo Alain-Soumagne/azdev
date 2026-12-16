@@ -1,5 +1,6 @@
 package dev.adoreview
 
+import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.wm.ex.ToolWindowEx
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.ide.util.PropertiesComponent
@@ -185,5 +186,12 @@ fun createPullRequest(project: Project, preferred: RepoRef?, sourceBranch: Strin
             Inbox.get(project).refresh()
             done()
         }
+    }
+}
+
+/** New pull requests and replies are announced without opening the tool window first. */
+class StartTracking : ProjectActivity {
+    override suspend fun execute(project: Project) {
+        ApplicationManager.getApplication().invokeLater({ Inbox.get(project).refresh(quiet = true) }, project.disposed)
     }
 }

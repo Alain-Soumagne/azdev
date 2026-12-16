@@ -1,7 +1,10 @@
 package dev.adoreview
 
+import javax.swing.ScrollPaneConstants
+import javax.swing.Icon
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.Disposable
 import com.intellij.diff.DiffContentFactory
-import git4idea.repo.GitRepositoryChangeListener
 import git4idea.repo.GitRemote
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.openapi.wm.ToolWindowManager
@@ -94,7 +97,7 @@ class GraphEditorProvider : FileEditorProvider, DumbAware {
 }
 
 private class GraphEditor(project: Project, private val file: VirtualFile) : UserDataHolderBase(), FileEditor {
-    private val panel = GraphPanel(project)
+    private val panel = GraphPanel(project, this)
 
     override fun getComponent(): JComponent = panel
     override fun getPreferredFocusedComponent(): JComponent = panel.table
@@ -110,9 +113,7 @@ private class GraphEditor(project: Project, private val file: VirtualFile) : Use
     init {
         // Whatever changes the repository, from this graph or elsewhere, shows at once.
         val later = Timer(300) { panel.load() }.apply { isRepeats = false }
-        project.messageBus.connect(this).subscribe(GitRepository.GIT_REPO_CHANGE, GitRepositoryChangeListener {
-            ApplicationManager.getApplication().invokeLater(later::restart, project.disposed)
-        })
+        onRepositoriesChanged(project, this) { later.restart() }
     }
 }
 
@@ -152,17 +153,16 @@ private const val MESSAGE_WIDTH = 360
 private const val COLUMN_WIDTH = "adoreview.graph.column."
 private val DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
 
-private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) {
+private class GraphPanel(private val project: Project, parent: Disposable) : JPanel(BorderLayout()) {
     private val inbox = Inbox.get(project)
     private var data = Loaded(emptyList(), emptyList())
     private var limit = PAGE
     private var requested = 0
     private var graphWidth = 70
 
-    private val repositories = git4idea.repo.GitRepositoryManager.getInstance(project).repositories
-    private val repositoryBox = ComboBox(repositories.toTypedArray()).apply {
+    private val repositoryBox = ComboBox<GitRepository>().apply {
         renderer = com.intellij.ui.dsl.listCellRenderer.textListCellRenderer("") { it.root.name }
-        isVisible = repositories.size > 1
+        showRepositories(project)
     }
     private val repository: GitRepository? get() = repositoryBox.selectedItem as GitRepository?
     private val repo: RepoRef?
@@ -186,8 +186,12 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
     }
     val table = JBTable(model)
     private val search = SearchTextField(false)
-    private val refModel = CollectionListModel<Pair<Ref, Int>>()
-    private val refList = JBList(refModel)
+    private val refModel = CollectionListModel<Pair<Ref, String>>()
+    private val refList = object : JBList<Pair<Ref, String>>(refModel) {
+        override fun getScrollableTracksViewportWidth() = true
+        override fun getToolTipText(event: MouseEvent): String? =
+            locationToIndex(event.point).takeIf { it >= 0 }?.let { model.getElementAt(it).first.name }
+    }
     private val details = JBTextArea().apply {
         isEditable = false
         lineWrap = true
@@ -227,16 +231,20 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
             secondComponent = bottom
         }
         add(OnePixelSplitter(false, "adoreview.graph.side", 0.2f).apply {
-            firstComponent = JBScrollPane(refList)
+            firstComponent = JBScrollPane(refList).apply {
+                horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+            }
             secondComponent = center
         }, BorderLayout.CENTER)
 
         repositoryBox.addActionListener { load() }
-        inbox.onChange { table.repaint() }
+        val stop = inbox.onChange { table.repaint() }
+        Disposer.register(parent) { stop() }
         load()
     }
 
     fun load() {
+        repositoryBox.showRepositories(project)
         val current = repository
         if (current == null) {
             table.emptyText.text = "No Git repository in this project"
@@ -248,18 +256,32 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
         background(project, "Loading the branch graph", {
             val commits = parseLog(git(project, current, GitCommand.LOG, "--branches", "--remotes", "--tags", "HEAD",
                 "--topo-order", "--decorate=full", "--max-count=$limit", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e"))
-            Loaded(commits, layoutGraph(commits))
-        }) { loaded ->
+            // Every branch and tag, also those older than the commits shown.
+            val refs = parseRefs(git(project, current, GitCommand.FOR_EACH_REF, "--format=$REF_FORMAT",
+                "refs/heads", "refs/remotes", "refs/tags"))
+            Loaded(commits, layoutGraph(commits)) to refs
+        }) { (loaded, refs) ->
             if (request != requested) return@background
             data = loaded
             model.fireTableDataChanged()
             val lanes = (loaded.rows.maxOfOrNull { row -> row.edges.maxOfOrNull { maxOf(it.from, it.to) } ?: 0 } ?: 0) + 1
             graphWidth = lanes.coerceIn(3, 14) * 18 + 16
             fitColumns()
-            val order = mapOf(RefKind.LOCAL to 0, RefKind.REMOTE to 1, RefKind.TAG to 2)
-            refModel.replaceAll(loaded.commits.flatMapIndexed { i, c -> c.refs.filter { it.kind != RefKind.HEAD }.map { it to i } }
-                .sortedWith(compareBy<Pair<Ref, Int>> { order[it.first.kind] }.thenBy { it.first.name.lowercase() }))
+            refModel.replaceAll(refs)
             select(loaded.commits.indexOfFirst { it.hash == selected }.coerceAtLeast(0))
+            sought?.let(::reveal)
+        }
+    }
+
+    /** A commit older than those shown: load more until it appears. */
+    private var sought: String? = null
+
+    private fun reveal(hash: String) {
+        val row = data.commits.indexOfFirst { it.hash == hash }
+        sought = hash.takeIf { row < 0 && data.commits.size >= limit }
+        if (row >= 0) select(row) else if (sought != null) {
+            limit *= 2
+            load()
         }
     }
 
@@ -385,7 +407,7 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
         for (ref in commit.refs.filter { it.kind != RefKind.HEAD }) {
             actions += DefaultActionGroup(refActions(ref)).apply {
                 templatePresentation.text = if (ref.kind == RefKind.TAG) "Tag ${ref.name}" else ref.name
-                templatePresentation.icon = if (ref.kind == RefKind.TAG) AllIcons.Nodes.Tag else AllIcons.Vcs.Branch
+                templatePresentation.icon = if (ref.kind == RefKind.TAG) Icons.Tag else AllIcons.Vcs.Branch
                 isPopup = true
             }
         }
@@ -404,7 +426,7 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
                 brancher.checkoutNewBranchStartingFrom(it, commit.hash, repositories, Runnable { load() })
             }
         }
-        actions += action("New Tag Here...", AllIcons.Nodes.Tag) {
+        actions += action("New Tag Here...", Icons.Tag) {
             ask("Tag name:", "New Tag on $short")?.let { brancher.createNewTag(it, commit.hash, repositories, Runnable { load() }) }
         }
         if (head != null) {
@@ -539,16 +561,19 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
     }
 
     private fun setUpSide() {
-        refList.cellRenderer = object : ColoredListCellRenderer<Pair<Ref, Int>>() {
-            override fun customizeCellRenderer(list: JList<out Pair<Ref, Int>>, value: Pair<Ref, Int>, index: Int, selected: Boolean, hasFocus: Boolean) {
+        refList.cellRenderer = object : ColoredListCellRenderer<Pair<Ref, String>>() {
+            override fun customizeCellRenderer(list: JList<out Pair<Ref, String>>, value: Pair<Ref, String>, index: Int, selected: Boolean, hasFocus: Boolean) {
                 val ref = value.first
                 icon = when (ref.kind) {
-                    RefKind.TAG -> AllIcons.Nodes.Tag
+                    RefKind.TAG -> Icons.Tag
                     RefKind.REMOTE -> AllIcons.General.Web
                     else -> AllIcons.Vcs.Branch
                 }
                 val current = ref.kind == RefKind.LOCAL && ref.name == repository?.currentBranchName
-                append(ref.name, if (current) SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES else SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                val metrics = list.getFontMetrics(if (current) list.font.deriveFont(Font.BOLD) else list.font)
+                val room = list.width - icon.iconWidth - iconTextGap - JBUI.scale(16)
+                append(if (room > 0) fit(metrics, ref.name, room) else ref.name,
+                    if (current) SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES else SimpleTextAttributes.REGULAR_ATTRIBUTES)
             }
         }
         refList.emptyText.text = "No branch"
@@ -564,7 +589,7 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
                 popup(refList, e.x, e.y, *refActions(refModel.getElementAt(index).first).toTypedArray())
             }
         })
-        refList.addListSelectionListener { if (!it.valueIsAdjusting) refList.selectedValue?.let { v -> select(v.second) } }
+        refList.addListSelectionListener { if (!it.valueIsAdjusting) refList.selectedValue?.let { v -> reveal(v.second) } }
 
         fileList.cellRenderer = object : ColoredListCellRenderer<FileChange>() {
             override fun customizeCellRenderer(list: JList<out FileChange>, value: FileChange, index: Int, selected: Boolean, hasFocus: Boolean) {
@@ -704,8 +729,8 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
             val commit = data.commits.getOrNull(row) ?: return g.dispose()
             val color = laneColor(data.rows[row].color)
             var x = JBUI.scale(4)
-            fun chip(text: String, chipColor: Color) {
-                x += paintChip(g, text, chipColor, x, height / 2) + JBUI.scale(4)
+            fun chip(text: String, chipColor: Color, icon: Icon? = null) {
+                x += paintChip(g, text, chipColor, x, height / 2, icon) + JBUI.scale(4)
             }
             pullRequestsAt(commit).forEach { chip("PR !${it.id}", Palette.green) }
             // A local branch and its remote at the same commit share one label.
@@ -713,7 +738,7 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
             val head = repository?.currentBranchName
             commit.refs.filter { it.kind == RefKind.LOCAL }.forEach { chip(if (it.name == head) "✓ ${it.name}" else it.name, color) }
             commit.refs.filter { it.kind == RefKind.REMOTE && it.name.substringAfter('/') !in local }.forEach { chip(it.name, color) }
-            commit.refs.filter { it.kind == RefKind.TAG }.forEach { chip("⌂ ${it.name}", Palette.grey) }
+            commit.refs.filter { it.kind == RefKind.TAG }.forEach { chip(it.name, Palette.grey, Icons.ChipTag) }
             val words = search.text.trim()
             val found = words.isNotEmpty() && matches(commit, words)
             g.font = JBUI.Fonts.label().let { if (found) it.deriveFont(Font.BOLD) else it }

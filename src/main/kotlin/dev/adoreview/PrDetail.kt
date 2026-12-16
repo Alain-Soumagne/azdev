@@ -30,6 +30,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     private var review: Review? = null
     private var stopListening: (() -> Unit)? = null
     private var requested = 0
+    private val reviews = mutableMapOf<Pair<RepoRef, Int>, Review>()
     private var sinceMyReview = false
 
     private val title = JBLabel().apply { font = JBUI.Fonts.label(15f).asBold(); minimumSize = Dimension(0, 0) }
@@ -186,15 +187,21 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             failed = { if (request == requested) progress.text = "Loading failed, see the notification" }) { loaded ->
             if (request != requested) return@background // another pull request was selected meanwhile
             stopListening?.invoke()
-            review = loaded
-            stopListening = loaded.onChange { showReview(loaded) }
-            sinceBox.isVisible = loaded.reviewedBefore != null
-            sinceBox.isSelected = loaded.since != null
+            val key = loaded.pr.repo to loaded.pr.id
+            val known = reviews[key]
+            // One object per pull request, as long as it shows the same code.
+            val current = if (known != null && known.sameContent(loaded)) known.also { it.absorb(loaded) } else loaded
+            reviews[key] = current
+            review = current
+            stopListening = current.onChange { showReview(current) }
+            refreshTabs(project, current)
+            sinceBox.isVisible = current.reviewedBefore != null
+            sinceBox.isSelected = current.since != null
             val keep = fileList.selectedValue?.path
-            fileModel.replaceAll(loaded.changes.sortedBy { it.path })
+            fileModel.replaceAll(current.changes.sortedBy { it.path })
             fileModel.items.indexOfFirst { it.path == keep }.takeIf { it >= 0 }?.let { fileList.selectedIndex = it }
-            showReview(loaded)
-            overview.load(loaded)
+            showReview(current)
+            overview.load(current)
         }
     }
 
@@ -296,7 +303,8 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             // A click on the icon marks the file as viewed.
             override fun mouseClicked(e: MouseEvent) {
                 val index = fileList.locationToIndex(e.point)
-                if (index >= 0 && e.clickCount == 1 && e.x < JBUI.scale(26)) toggle()
+                // A double-click opens the file: its second click takes the mark of the first one back.
+                if (index >= 0 && e.clickCount <= 2 && e.x < JBUI.scale(26)) toggle()
             }
         })
         PopupHandler.installPopupMenu(fileList, DefaultActionGroup(
@@ -406,13 +414,10 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         fun load(r: Review) {
             clear()
             val description = r.pr.description.ifBlank { "No description." }
-            add(JBTextArea(showMentions(description, r.people())).apply {
-                isEditable = false
-                isOpaque = false
-                lineWrap = true
-                wrapStyleWord = true
-                alignmentX = LEFT_ALIGNMENT
-            })
+            markdownViews(showMentions(description, r.people())).forEach {
+                it.alignmentX = LEFT_ALIGNMENT
+                add(it)
+            }
             blockers = readiness(r.pr, emptyList()).filter { it.ok != true && it.blocking }.map { it.label }
             val merge = section("Merge readiness")
             val builds = section("Builds")

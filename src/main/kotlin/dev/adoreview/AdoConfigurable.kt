@@ -18,6 +18,37 @@ class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
     private lateinit var urlField: javax.swing.JTextField
     private lateinit var userField: javax.swing.JTextField
 
+    /** Read off the UI thread; null until it arrives. */
+    private var storedPassword: String? = null
+
+    private fun loadPassword() {
+        storedPassword = null
+        passwordField.text = ""
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val password = s.password
+            ApplicationManager.getApplication().invokeLater({
+                storedPassword = password
+                if (passwordField.password.isEmpty()) passwordField.text = password
+            }, ModalityState.any())
+        }
+    }
+
+    private fun passwordModified(): Boolean {
+        val typed = String(passwordField.password)
+        // Not read yet: an empty field must not erase what is stored.
+        return storedPassword?.let { typed != it } ?: typed.isNotEmpty()
+    }
+
+    private fun savePassword() {
+        if (!passwordModified()) return
+        val typed = String(passwordField.password)
+        storedPassword = typed
+        ApplicationManager.getApplication().executeOnPooledThread {
+            s.password = typed
+            AdoApi.reset()
+        }
+    }
+
     override fun apply() {
         super.apply()
         AdoApi.reset()
@@ -39,9 +70,9 @@ class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
         }
         row("Password:") {
             cell(passwordField).columns(COLUMNS_MEDIUM)
-                .onReset { passwordField.text = s.password }
-                .onApply { s.password = String(passwordField.password) }
-                .onIsModified { String(passwordField.password) != s.password }
+                .onReset(::loadPassword)
+                .onApply(::savePassword)
+                .onIsModified(::passwordModified)
         }
         row("Refresh every:") {
             spinner(0..60).bindIntValue(s.state::refreshMinutes).gap(RightGap.SMALL)
