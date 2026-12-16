@@ -62,8 +62,11 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
     private fun pr(p: PullRequest) = "${git(p.repo)}/pullRequests/${p.id}"
 
     private fun call(method: String, url: String, body: JsonElement? = null): JsonObject {
-        val full = url + (if ('?' in url) "&" else "?") + "api-version=7.0"
-        val r = transport(method, full, body?.toString())
+        fun send(version: String) =
+            transport(method, url + (if ('?' in url) "&" else "?") + "api-version=$version", body?.toString())
+        var r = send("7.0")
+        // Some resources only exist as previews on the server. It refuses them before doing anything, so asking again is safe.
+        if (r.status == 400 && "-preview" in r.body) r = send("7.0-preview")
         if (r.status == 401) throw AdoException("Authentication refused (HTTP 401). Check Settings > Tools > Azure DevOps Server.")
         if (r.status !in 200..299) {
             val message = runCatching { JsonParser.parseString(r.body).asJsonObject.str("message") }.getOrDefault("")

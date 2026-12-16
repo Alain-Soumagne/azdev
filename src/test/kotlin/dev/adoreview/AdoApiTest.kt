@@ -42,4 +42,16 @@ class AdoApiTest {
         assertEquals("$collection/My%20Project/_apis/git/repositories/repo/pullRequests/3/threads?api-version=7.0", url)
         assert(body!!.contains("\"rightFileEnd\":{\"line\":4,\"offset\":3}"))
     }
+
+    @Test
+    fun asksAgainAsPreviewWhenTheServerRequiresIt() {
+        val urls = mutableListOf<String>()
+        val api = AdoApi(collection) { _, url, _ ->
+            urls += url
+            if ("7.0-preview" in url) RawHttp.Response(200, emptyList(), """{"authenticatedUser":{"id":"u","providerDisplayName":"Ann"}}""")
+            else RawHttp.Response(400, emptyList(), """{"message":"The -preview flag must be supplied in the api-version."}""")
+        }
+        assertEquals(Person("u", "Ann"), api.me())
+        assertEquals(2, urls.size)
+    }
 }
