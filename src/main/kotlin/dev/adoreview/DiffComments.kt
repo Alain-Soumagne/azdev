@@ -2,7 +2,6 @@ package dev.adoreview
 
 import com.intellij.diff.DiffContentFactory
 import com.intellij.diff.DiffContext
-import com.intellij.diff.DiffDialogHints
 import com.intellij.diff.DiffExtension
 import com.intellij.diff.DiffManager
 import com.intellij.diff.FrameDiffTool
@@ -17,28 +16,48 @@ import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.CustomShortcutSet
-import com.intellij.openapi.editor.Editor
-import com.intellij.openapi.editor.colors.EditorColors
-import com.intellij.openapi.editor.markup.GutterIconRenderer
-import com.intellij.openapi.editor.markup.HighlighterLayer
-import com.intellij.openapi.editor.markup.RangeHighlighter
+import com.intellij.openapi.fileEditor.FileEditor
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorPolicy
+import com.intellij.openapi.fileEditor.FileEditorProvider
+import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.fileTypes.FileTypeManager
+import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.DumbAwareToggleAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
+import com.intellij.openapi.util.UserDataHolderBase
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.testFramework.LightVirtualFile
+import com.intellij.ui.OnePixelSplitter
+import java.beans.PropertyChangeListener
+import javax.swing.JComponent
 import javax.swing.KeyStroke
 
-private class DiffTarget(val review: Review, val change: Change)
-
-private val TARGET = Key.create<DiffTarget>("adoreview.diff.target")
+private val PANE = Key.create<ReviewPane>("adoreview.diff.pane")
 private val RIGHT_SIDE = Key.create<Boolean>("adoreview.diff.rightSide")
 
-fun openDiff(project: Project, review: Review, change: Change) {
+/** Opens the diff of one file in an editor tab, with the comments column on its right. */
+fun openDiff(project: Project, review: Review, change: Change, threadId: Int? = null) {
+    val manager = FileEditorManager.getInstance(project)
+    manager.openFiles.filterIsInstance<ReviewFile>().firstOrNull { it.review === review && it.change == change }?.let {
+        it.thread = threadId
+        manager.openFile(it, true).filterIsInstance<ReviewEditor>().firstOrNull()?.showThread()
+        return
+    }
     background(project, "Loading ${change.path}", {
         val api = AdoApi.current()
         val type = change.type.lowercase()
-        val left = if (type == "add") "" else api.fileContent(review.pr.repo, change.originalPath, review.iteration.baseCommit)
+        // Since the last review, a file added by the pull request may already have existed then.
+        val before = review.since
+        val left = when {
+            before != null -> runCatching { api.fileContent(review.pr.repo, change.originalPath, before.sourceCommit) }
+                .getOrElse { if ("add" in type) "" else throw it }
+            type == "add" -> ""
+            else -> api.fileContent(review.pr.repo, change.originalPath, review.iteration.baseCommit)
+        }
         val right = if ("delete" in type) "" else api.fileContent(review.pr.repo, change.path, review.iteration.sourceCommit)
         left to right
     }) { (left, right) ->
@@ -46,85 +65,127 @@ fun openDiff(project: Project, review: Review, change: Change) {
             notify(project, "${change.path} is a binary file: no diff.")
             return@background
         }
-        val fileType = FileTypeManager.getInstance().getFileTypeByFileName(change.path.substringAfterLast('/'))
+        manager.openFile(ReviewFile(review, change, left, right).also { it.thread = threadId }, true)
+    }
+}
+
+/** The virtual file behind a review tab. */
+class ReviewFile(val review: Review, val change: Change, val left: String, val right: String) :
+    LightVirtualFile("PR ${review.pr.id} - ${change.path.substringAfterLast('/')}") {
+    /** Discussion to show when the tab opens. */
+    var thread: Int? = null
+
+    init { isWritable = false }
+}
+
+class ReviewEditorProvider : FileEditorProvider, DumbAware {
+    override fun accept(project: Project, file: VirtualFile) = file is ReviewFile
+    override fun createEditor(project: Project, file: VirtualFile): FileEditor = ReviewEditor(project, file as ReviewFile)
+    override fun getEditorTypeId() = "adoreview.diff"
+    override fun getPolicy() = FileEditorPolicy.HIDE_DEFAULT_EDITOR
+}
+
+private class ReviewEditor(private val project: Project, private val file: ReviewFile) : UserDataHolderBase(), FileEditor {
+    private val diffPanel = DiffManager.getInstance().createRequestPanel(project, this, null)
+    private val pane = ReviewPane(project, file.review, file.change)
+    private val splitter = OnePixelSplitter(false, "adoreview.comments.width", 0.76f)
+
+    init {
+        Disposer.register(this, pane)
+        val fileType = FileTypeManager.getInstance().getFileTypeByFileName(file.change.path.substringAfterLast('/'))
         val factory = DiffContentFactory.getInstance()
         val request = SimpleDiffRequest(
-            "PR ${review.pr.id}: ${change.path}",
-            factory.create(project, left, fileType), factory.create(project, right, fileType),
-            review.pr.targetBranch, review.pr.sourceBranch
+            "PR ${file.review.pr.id}: ${file.change.path}",
+            factory.create(project, file.left, fileType), factory.create(project, file.right, fileType),
+            if (file.review.since != null) "Your last review" else file.review.pr.targetBranch, file.review.pr.sourceBranch
         )
-        request.putUserData(TARGET, DiffTarget(review, change))
+        request.putUserData(PANE, pane)
         // Comments are anchored to one side of the file, so always show both sides.
         request.putUserData(DiffUserDataKeysEx.FORCE_DIFF_TOOL, SimpleDiffTool.INSTANCE)
         request.putUserData(DiffUserDataKeys.FORCE_READ_ONLY, true)
-        request.putUserData(DiffUserDataKeys.CONTEXT_ACTIONS, listOf(AddCommentAction(project, DiffTarget(review, change))))
-        DiffManager.getInstance().showDiff(project, request, DiffDialogHints.FRAME)
+        // Context actions appear in the diff toolbar (icon only) and in the right-click menu.
+        val review = file.review
+        val change = file.change
+        request.putUserData(DiffUserDataKeys.CONTEXT_ACTIONS, listOf(
+            action("Previous Comment", AllIcons.Actions.PreviousOccurence) { pane.step(-1) },
+            action("Next Comment", AllIcons.Actions.NextOccurence) { pane.step(1) },
+            action("Mark as Viewed and Open Next File", AllIcons.Actions.Checked) {
+                review.setViewed(change, true)
+                val files = review.changes.sortedBy { it.path }
+                val at = files.indexOfFirst { it.path == change.path }
+                val next = (files.drop(at + 1) + files.take(at + 1)).firstOrNull { !review.isViewed(it) }
+                if (next == null) notify(project, "All ${files.size} files of !${review.pr.id} are viewed.")
+                else {
+                    openDiff(project, review, next)
+                    FileEditorManager.getInstance(project).closeFile(file)
+                }
+            },
+            *webActions("File ") { WebLinks.current().pullRequestFile(review.pr.repo, review.pr.id, change.path) },
+            ToggleCommentsAction(pane),
+        ))
+        diffPanel.setRequest(request)
+        splitter.firstComponent = diffPanel.component
+        splitter.secondComponent = pane.component
+        showThread()
     }
+
+    fun showThread() {
+        file.thread?.let(pane::show)
+        file.thread = null
+    }
+
+    override fun getComponent(): JComponent = splitter
+    override fun getPreferredFocusedComponent() = diffPanel.preferredFocusedComponent
+    override fun getName() = "Pull request diff"
+    override fun getFile(): VirtualFile = file
+    override fun setState(state: FileEditorState) {}
+    override fun isModified() = false
+    override fun isValid() = true
+    override fun addPropertyChangeListener(listener: PropertyChangeListener) {}
+    override fun removePropertyChangeListener(listener: PropertyChangeListener) {}
+    override fun dispose() {}
 }
 
-/** Adds the "comment on lines" action and the discussion markers to diffs opened by this plugin. */
+/** Connects the editors of this plugin's diffs to their comments column. */
 class CommentDiffExtension : DiffExtension() {
     override fun onViewerCreated(viewer: FrameDiffTool.DiffViewer, context: DiffContext, request: DiffRequest) {
-        val target = request.getUserData(TARGET) ?: return
+        val pane = request.getUserData(PANE) ?: return
         val diff = viewer as? TwosideTextDiffViewer ?: return
-        val project = context.project ?: return
-        val addComment = request.getUserData(DiffUserDataKeys.CONTEXT_ACTIONS)?.firstOrNull { it is AddCommentAction }
         diff.editors.forEachIndexed { index, editor ->
-            val rightSide = index == 1
-            editor.putUserData(RIGHT_SIDE, rightSide)
-            addComment?.registerCustomShortcutSet(
+            editor.putUserData(RIGHT_SIDE, index == 1)
+            editor.putUserData(PANE, pane)
+            // A local copy: the shortcuts of the registered action must not be changed.
+            AddCommentAction().registerCustomShortcutSet(
                 CustomShortcutSet(KeyStroke.getKeyStroke("alt shift C")), editor.contentComponent, viewer)
-            val marks = mutableListOf<RangeHighlighter>()
-            fun paint() {
-                marks.forEach { if (!editor.isDisposed) editor.markupModel.removeHighlighter(it) }
-                marks.clear()
-                if (editor.isDisposed) return
-                val path = if (rightSide) target.change.path else target.change.originalPath
-                target.review.threads
-                    .filter { it.filePath == path && it.anchor?.rightSide == rightSide }
-                    .forEach { thread -> mark(project, target.review, editor, thread)?.let { marks += it } }
-            }
-            paint()
-            val stop = target.review.onChange(::paint)
-            Disposer.register(viewer) { stop() }
         }
-    }
-
-    private fun mark(project: Project, review: Review, editor: Editor, thread: CommentThread): RangeHighlighter? {
-        val anchor = thread.anchor ?: return null
-        val document = editor.document
-        val first = anchor.startLine - 1
-        if (first < 0 || first >= document.lineCount) return null
-        val last = (anchor.endLine - 1).coerceIn(first, document.lineCount - 1)
-        val h = editor.markupModel.addRangeHighlighter(
-            EditorColors.SEARCH_RESULT_ATTRIBUTES.takeIf { !thread.isResolved },
-            document.getLineStartOffset(first), document.getLineEndOffset(last),
-            HighlighterLayer.SELECTION - 1, com.intellij.openapi.editor.markup.HighlighterTargetArea.LINES_IN_RANGE
-        )
-        h.gutterIconRenderer = object : GutterIconRenderer() {
-            override fun getIcon() = if (thread.isResolved) AllIcons.General.InspectionsOK else AllIcons.General.Balloon
-            override fun getTooltipText() = thread.render().take(600)
-            override fun getClickAction() = DumbAwareAction.create { ThreadDialog(project, review, thread).show() }
-            override fun isNavigateAction() = true
-            override fun equals(other: Any?) = other === this
-            override fun hashCode() = thread.id
-        }
-        return h
+        pane.attach(diff.editors, viewer)
     }
 }
 
-private class AddCommentAction(private val project: Project, private val target: DiffTarget) :
-    DumbAwareAction("Add PR Comment (Alt+Shift+C)", "Comment the current line or the selected lines", AllIcons.General.Balloon) {
+private class ToggleCommentsAction(private val pane: ReviewPane) :
+    DumbAwareToggleAction("Show or Hide Comments", null, AllIcons.Actions.PreviewDetails) {
+
+    override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    override fun isSelected(e: AnActionEvent) = pane.shown
+    override fun setSelected(e: AnActionEvent, state: Boolean) { pane.shown = state }
+}
+
+/** Registered in plugin.xml so that it shows in the right-click menu of this plugin's diffs. */
+class AddCommentAction : DumbAwareAction() {
 
     override fun getActionUpdateThread() = ActionUpdateThread.EDT
 
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabled = e.getData(CommonDataKeys.EDITOR)?.getUserData(RIGHT_SIDE) != null
+        val commentable = e.getData(CommonDataKeys.EDITOR)?.getUserData(PANE) != null
+        e.presentation.isEnabled = commentable
+        // Stays out of the menus of every other diff.
+        if (e.isFromContextMenu) e.presentation.isVisible = commentable
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return
         val rightSide = editor.getUserData(RIGHT_SIDE) ?: return
+        val pane = editor.getUserData(PANE) ?: return
         val document = editor.document
         if (document.lineCount == 0) return
         val selection = editor.selectionModel
@@ -139,11 +200,8 @@ private class AddCommentAction(private val project: Project, private val target:
             start = editor.caretModel.logicalPosition.line.coerceAtMost(document.lineCount - 1)
             end = start
         }
-        val anchor = Anchor(rightSide, start + 1, end + 1, document.getLineEndOffset(end) - document.getLineStartOffset(end) + 1)
-        val lines = if (start == end) "line ${start + 1}" else "lines ${start + 1}-${end + 1}"
-        val text = askText(project, "Comment on $lines") ?: return
-        target.review.update("Posting comment") {
-            createThread(target.review.pr, text, target.review.iteration, target.change, anchor)
-        }
+        selection.removeSelection()
+        pane.startDraft(Anchor(rightSide, start + 1, end + 1,
+            document.getLineEndOffset(end) - document.getLineStartOffset(end) + 1))
     }
 }

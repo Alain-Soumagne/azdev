@@ -1,212 +1,160 @@
 package dev.adoreview
 
+import com.intellij.openapi.wm.ex.ToolWindowEx
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.ide.util.PropertiesComponent
 import com.intellij.icons.AllIcons
-import com.intellij.openapi.actionSystem.*
-import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.ide.BrowserUtil
+import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAware
-import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.SimpleToolWindowPanel
-import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
-import com.intellij.ui.*
-import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBList
+import com.intellij.ui.CollectionListModel
+import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.OnePixelSplitter
+import com.intellij.ui.PopupHandler
+import com.intellij.ui.SearchTextField
 import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.content.ContentFactory
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
-import java.awt.event.KeyAdapter
-import java.awt.event.KeyEvent
-import java.awt.event.MouseEvent
+import java.awt.Dimension
 import javax.swing.*
+import javax.swing.event.DocumentEvent
 
 class PrToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = PrPanel(project)
         toolWindow.contentManager.addContent(ContentFactory.getInstance().createContent(panel, "", false))
-        panel.refresh()
+        Inbox.get(project).refresh()
+        // The default height of a bottom tool window is too small for a review: enlarge it, once.
+        val properties = PropertiesComponent.getInstance()
+        if (toolWindow is ToolWindowEx && !properties.getBoolean(TALLER)) {
+            properties.setValue(TALLER, true)
+            ApplicationManager.getApplication().invokeLater { toolWindow.stretchHeight(JBUI.scale(180)) }
+        }
     }
 }
 
-private class PrPanel(private val project: Project) : SimpleToolWindowPanel(true, true) {
-    private val prModel = CollectionListModel<PullRequest>()
-    private val prList = JBList(prModel)
-    private val fileModel = CollectionListModel<Change>()
-    private val fileList = JBList(fileModel)
-    private val threadModel = CollectionListModel<CommentThread>()
-    private val threadList = JBList(threadModel)
-    private val header = JBLabel()
-    private var repositories = emptyMap<RepoRef, git4idea.repo.GitRepository>()
-    private var review: Review? = null
-    private var stopListening: (() -> Unit)? = null
-    private var requested = 0
+private const val TALLER = "adoreview.toolWindow.taller"
+
+private enum class Filter(val label: String) {
+    ALL("All"), TO_REVIEW("To review"), MINE("Mine"), DRAFTS("Drafts");
+
+    fun accepts(item: InboxItem, me: String) = when (this) {
+        ALL -> true
+        TO_REVIEW -> item.section == Section.TO_REVIEW
+        MINE -> item.pr.authorId == me
+        DRAFTS -> item.pr.isDraft
+    }
+}
+
+private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
+    private val inbox = Inbox.get(project)
+    private val model = CollectionListModel<InboxItem>()
+    private val list = prList(model) { inbox.repositories.size > 1 }
+    private val search = SearchTextField(false)
+    private val detail = PrDetail(project) { inbox.refresh() }
+    private var filter = Filter.ALL
+    private val chips = Filter.values().associateWith { f -> Chip(f.label, Palette.blue) { filter = f; refreshList() } }
+    private var selectedKey: Pair<RepoRef, Int>? = null
+    private var filtering = false
 
     init {
-        prList.cellRenderer = renderer<PullRequest> { pr ->
-            append("!${pr.id}  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-            append(pr.title)
-            if (pr.isDraft) append("  [draft]", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-            append("   ${pr.author} · ${pr.sourceBranch} → ${pr.targetBranch}", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
-            if (repositories.size > 1) append("   ${pr.repo}", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
-        }
-        fileList.cellRenderer = renderer<Change> { change ->
-            icon = com.intellij.openapi.fileTypes.FileTypeManager.getInstance()
-                .getFileTypeByFileName(change.path.substringAfterLast('/')).icon
-            append(change.path.substringAfterLast('/'))
-            append("  ${change.type}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-            val open = review?.threadsOf(change)?.count { !it.isResolved } ?: 0
-            if (open > 0) append("  $open open", SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
-            append("   ${change.path.substringBeforeLast('/')}", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
-        }
-        threadList.cellRenderer = renderer<CommentThread> { t ->
-            icon = if (t.isResolved) AllIcons.General.InspectionsOK else AllIcons.General.Balloon
-            val first = t.comments.first()
-            append("${first.author}: ")
-            append(first.content.lineSequence().first().take(120))
-            val replies = t.comments.size - 1
-            if (replies > 0) append("  (+$replies)", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-            val where = t.filePath?.let { it.substringAfterLast('/') + (t.anchor?.let { a -> ":${a.startLine}" } ?: "") } ?: "general"
-            append("   $where · ${t.status}", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
-        }
-
-        prList.addListSelectionListener { if (!it.valueIsAdjusting) select(prList.selectedValue) }
-        onActivate(fileList) { fileList.selectedValue?.let { c -> review?.let { r -> openDiff(project, r, c) } } }
-        onActivate(threadList) { threadList.selectedValue?.let { t -> review?.let { r -> ThreadDialog(project, r, t).show() } } }
-        PopupHandler.installPopupMenu(fileList, DefaultActionGroup(
-            action("Show Diff", AllIcons.Actions.Diff) { fileList.selectedValue?.let { c -> review?.let { r -> openDiff(project, r, c) } } },
-            action("Open Local File", AllIcons.Actions.EditSource) { fileList.selectedValue?.let { openLocal(it.path, 1) } },
-            action("Comment on File", AllIcons.General.Balloon) { commentFile() }
-        ), "AdoReview.Files")
-        PopupHandler.installPopupMenu(threadList, DefaultActionGroup(
-            action("Open Discussion", AllIcons.General.Balloon) { threadList.selectedValue?.let { t -> review?.let { r -> ThreadDialog(project, r, t).show() } } },
-            action("Open Local File", AllIcons.Actions.EditSource) {
-                threadList.selectedValue?.let { t -> t.filePath?.let { openLocal(it, t.anchor?.startLine ?: 1) } }
-            }
-        ), "AdoReview.Threads")
-
-        val details = JPanel(BorderLayout()).apply {
-            add(JPanel(BorderLayout()).apply {
-                header.border = JBUI.Borders.empty(4, 8)
-                add(header, BorderLayout.CENTER)
-                add(toolbar(this@PrPanel,
-                    action("Add General Comment", AllIcons.General.Add) { commentGeneral() },
-                    voteGroup()
-                ), BorderLayout.SOUTH)
-            }, BorderLayout.NORTH)
-            add(JBTabbedPane().apply {
-                addTab("Files", JBScrollPane(fileList))
-                addTab("Discussions", JBScrollPane(threadList))
-            }, BorderLayout.CENTER)
-        }
-        setContent(OnePixelSplitter(false, 0.45f).apply {
-            firstComponent = JBScrollPane(prList)
-            secondComponent = details
+        search.preferredSize = Dimension(JBUI.scale(200), search.preferredSize.height)
+        search.maximumSize = search.preferredSize
+        search.textEditor.emptyText.text = "Search title, author, branch, #id"
+        search.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) = refreshList()
         })
-        toolbar = toolbar(this,
-            action("Refresh", AllIcons.Actions.Refresh) { refresh() },
+
+        val actions = toolbar(this,
+            action("Branch Graph", AllIcons.Vcs.Branch) { openGraph(project) },
+            tfsMenu { list.selectedValue?.pr?.repo ?: inbox.repositories.keys.firstOrNull() },
             action("Create Pull Request", AllIcons.General.Add) { createPr() },
+            action("Refresh", AllIcons.Actions.Refresh) { inbox.refresh(); detail.reload() },
             action("Settings", AllIcons.General.Settings) {
                 ShowSettingsUtil.getInstance().showSettingsDialog(project, AdoConfigurable::class.java)
-                refresh()
-            }
+                inbox.refresh()
+            },
         )
-        fileList.emptyText.text = "Select a pull request"
-        threadList.emptyText.text = "No discussion"
-    }
+        val top = JPanel(BorderLayout()).apply {
+            border = JBUI.Borders.empty(3, 8)
+            add(row(*chips.values.toTypedArray(), search), BorderLayout.WEST)
+            add(actions, BorderLayout.EAST)
+        }
 
-    fun refresh() {
-        prList.emptyText.text = "Loading..."
-        val selected = prList.selectedValue?.let { it.repo to it.id }
-        prModel.removeAll()
-        background(project, "Loading pull requests", {
-            val found = GitRemotes.detect(project)
-            val api = if (found.isEmpty()) null else AdoApi.current()
-            val all = mutableListOf<PullRequest>()
-            val errors = mutableListOf<String>()
-            for (repo in found.keys) {
-                try { all += api!!.activePullRequests(repo) }
-                catch (e: Exception) { errors += "$repo: ${e.message}" }
+        list.addListSelectionListener {
+            if (it.valueIsAdjusting || filtering) return@addListSelectionListener
+            list.selectedValue?.let { item ->
+                selectedKey = item.pr.repo to item.pr.id
+                detail.show(item.pr)
             }
-            Triple(found, all.sortedByDescending { it.id }, errors)
-        }, failed = { prList.emptyText.text = "Loading failed, see the notification" }) { (found, all, errors) ->
-            repositories = found
-            prModel.replaceAll(all)
-            prList.emptyText.text = when {
-                found.isEmpty() -> "No Azure DevOps remote (.../_git/...) found. If the project just opened, press Refresh."
-                errors.isNotEmpty() -> "Loading failed, see the notification"
-                else -> "No active pull request in ${found.keys.joinToString()}"
-            }
-            errors.forEach { notify(project, it, com.intellij.notification.NotificationType.ERROR) }
-            val index = all.indexOfFirst { selected == it.repo to it.id }
-            if (index >= 0) prList.selectedIndex = index else select(null)
         }
-    }
+        PopupHandler.installPopupMenu(list, com.intellij.openapi.actionSystem.DefaultActionGroup(*listActions()), "AdoReview.List")
 
-    private fun select(pr: PullRequest?) {
-        stopListening?.invoke()
-        review = null
-        fileModel.removeAll()
-        threadModel.removeAll()
-        header.text = ""
-        val request = ++requested
-        if (pr == null) return
-        header.text = "Loading !${pr.id}..."
-        background(
-            project, "Loading pull request ${pr.id}", { Review.load(project, pr) },
-            failed = { if (request == requested) header.text = "Loading !${pr.id} failed, see the notification" },
-        ) { loaded ->
-            if (request != requested) return@background // another pull request was selected meanwhile
-            review = loaded
-            stopListening = loaded.onChange { showThreads(loaded) }
-            fileModel.replaceAll(loaded.changes.sortedBy { it.path })
-            showThreads(loaded)
-            val votes = pr.reviewers.joinToString { (name, vote) -> "${escape(name)}: ${voteLabel(vote)}" }
-            header.text = "<html><b>!${pr.id} ${escape(pr.title)}</b><br>${escape(pr.description).take(600).replace("\n", "<br>")}" +
-                    (if (votes.isEmpty()) "" else "<br><i>$votes</i>") + "</html>"
+        add(top, BorderLayout.NORTH)
+        add(OnePixelSplitter(false, "adoreview.inbox.width", 0.4f).apply {
+            firstComponent = JBScrollPane(list).apply { border = JBUI.Borders.empty() }
+            secondComponent = detail
+        }, BorderLayout.CENTER)
+
+        inbox.onChange { refreshList() }
+        inbox.onShow = { pr ->
+            filter = Filter.ALL
+            search.text = ""
+            selectedKey = pr.repo to pr.id
+            refreshList()
+            detail.show(pr)
         }
+        refreshList()
     }
 
-    private fun showThreads(r: Review) {
-        threadModel.replaceAll(r.threads.sortedWith(compareBy<CommentThread> { it.isResolved }.thenBy { it.filePath ?: "" }))
-        fileList.repaint()
+    private fun listActions(): Array<AnAction> {
+        fun selected() = list.selectedValue?.pr
+        return arrayOf(
+            *webActions { selected()?.let { WebLinks.current().pullRequest(it.repo, it.id) } },
+            action("Compare Branches in TFS", AllIcons.Actions.Diff) {
+                selected()?.let { BrowserUtil.browse(WebLinks.current().compare(it.repo, it.targetBranch, it.sourceBranch)) }
+            },
+            action("Checkout Source Branch", AllIcons.Actions.CheckOut) {
+                selected()?.let { checkoutBranch(project, it.repo, it.sourceBranch) }
+            },
+        )
     }
 
-    private fun commentGeneral() {
-        val r = review ?: return
-        val text = askText(project, "Comment on the pull request") ?: return
-        r.update("Posting comment") { createThread(r.pr, text) }
-    }
-
-    private fun commentFile() {
-        val r = review ?: return
-        val change = fileList.selectedValue ?: return
-        val text = askText(project, "Comment on ${change.path}") ?: return
-        r.update("Posting comment") { createThread(r.pr, text, r.iteration, change) }
-    }
-
-    private fun voteGroup(): DefaultActionGroup {
-        val group = DefaultActionGroup("Vote", true)
-        group.templatePresentation.icon = AllIcons.Actions.Checked
-        listOf(10, 5, -5, -10, 0).forEach { vote ->
-            group.add(action(if (vote == 0) "Reset vote" else voteLabel(vote), null) {
-                val pr = review?.pr ?: return@action
-                background(project, "Voting", { AdoApi.current().vote(pr, vote) }) {
-                    notify(project, "Vote saved on !${pr.id}: ${voteLabel(vote)}")
-                    refresh()
-                }
-            })
+    private fun refreshList() {
+        val all = inbox.items
+        chips.forEach { (f, chip) ->
+            chip.text = "${f.label}  ${all.count { f.accepts(it, inbox.me.id) }}"
+            chip.selected = f == filter
         }
-        return group
+        val words = search.text.trim().lowercase()
+        val shown = all.filter { filter.accepts(it, inbox.me.id) }.filter {
+            words.isEmpty() || "#${it.pr.id} ${it.pr.title} ${it.pr.author} ${it.pr.sourceBranch} ${it.pr.targetBranch}"
+                .lowercase().contains(words)
+        }
+        filtering = true
+        model.replaceAll(shown)
+        val index = shown.indexOfFirst { selectedKey == it.pr.repo to it.pr.id }
+        if (index >= 0) list.selectedIndex = index else list.clearSelection()
+        filtering = false
+        list.emptyText.text = when {
+            inbox.loading && all.isEmpty() -> "Loading..."
+            inbox.problem != null && all.isEmpty() -> "Loading failed: ${inbox.problem}"
+            inbox.repositories.isEmpty() -> "No Azure DevOps remote (.../_git/...) found. If the project just opened, press Refresh."
+            all.isEmpty() -> "No active pull request"
+            else -> "No pull request matches this filter"
+        }
+        all.firstOrNull { selectedKey == it.pr.repo to it.pr.id }?.let { detail.update(it.pr) }
     }
 
     private fun createPr() {
         background(project, "Loading branches", {
             val found = GitRemotes.detect(project)
-            val entry = prList.selectedValue?.repo?.let { r -> found[r]?.let { r to it } }
+            val entry = list.selectedValue?.pr?.repo?.let { r -> found[r]?.let { r to it } }
                 ?: found.entries.firstOrNull()?.toPair()
                 ?: throw AdoException("No Azure DevOps remote found in this project.")
             val api = AdoApi.current()
@@ -224,50 +172,8 @@ private class PrPanel(private val project: Project) : SimpleToolWindowPanel(true
                 AdoApi.current().createPullRequest(repo, source, target, title, description, draft)
             }) { id ->
                 notify(project, "Pull request !$id created.")
-                refresh()
+                inbox.refresh()
             }
         }
-    }
-
-    /** Opens the file of the open project, which may be on another branch than the pull request. */
-    private fun openLocal(path: String, line: Int) {
-        val repository = review?.pr?.repo?.let { repositories[it] } ?: return
-        val file = LocalFileSystem.getInstance().refreshAndFindFileByPath(repository.root.path + path)
-        if (file == null) notify(project, "$path does not exist in the local branch.")
-        else OpenFileDescriptor(project, file, (line - 1).coerceAtLeast(0), 0).navigate(true)
-    }
-
-    private fun voteLabel(vote: Int) = when (vote) {
-        10 -> "Approved"
-        5 -> "Approved with suggestions"
-        -5 -> "Waiting for author"
-        -10 -> "Rejected"
-        else -> "No vote"
-    }
-
-    private fun escape(s: String) = com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(s)
-
-    private fun <T> renderer(paint: ColoredListCellRenderer<T>.(T) -> Unit) = object : ColoredListCellRenderer<T>() {
-        override fun customizeCellRenderer(list: JList<out T>, value: T, index: Int, selected: Boolean, hasFocus: Boolean) = paint(value)
-    }
-
-    private fun onActivate(list: JList<*>, run: () -> Unit) {
-        object : DoubleClickListener() {
-            override fun onDoubleClick(event: MouseEvent): Boolean { run(); return true }
-        }.installOn(list)
-        list.addKeyListener(object : KeyAdapter() {
-            override fun keyPressed(e: KeyEvent) { if (e.keyCode == KeyEvent.VK_ENTER) run() }
-        })
-    }
-
-    private fun action(text: String, icon: Icon?, run: () -> Unit): AnAction =
-        object : DumbAwareAction(text, null, icon) {
-            override fun actionPerformed(e: AnActionEvent) = run()
-        }
-
-    private fun toolbar(target: JComponent, vararg actions: AnAction): JComponent {
-        val bar = ActionManager.getInstance().createActionToolbar("AdoReview", DefaultActionGroup(*actions), true)
-        bar.targetComponent = target
-        return bar.component
     }
 }

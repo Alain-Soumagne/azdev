@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "dev.adoreview"
-version = providers.gradleProperty("pluginVersion").getOrElse("0.2.0")
+version = providers.gradleProperty("pluginVersion").getOrElse("0.4.0")
 
 repositories {
     mavenCentral()

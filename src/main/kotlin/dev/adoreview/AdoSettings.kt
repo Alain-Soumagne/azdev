@@ -24,6 +24,7 @@ class AdoSettings : PersistentStateComponent<AdoSettings.State> {
         var collectionUrl: String = ""
         var authMode: String = AuthMode.WINDOWS_SSO.name
         var userName: String = ""
+        var refreshMinutes: Int = 3
     }
 
     private var state = State()

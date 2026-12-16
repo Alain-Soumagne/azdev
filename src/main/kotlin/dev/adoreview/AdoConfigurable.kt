@@ -43,6 +43,10 @@ class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
                 .onApply { s.password = String(passwordField.password) }
                 .onIsModified { String(passwordField.password) != s.password }
         }
+        row("Refresh every:") {
+            spinner(0..60).bindIntValue(s.state::refreshMinutes).gap(RightGap.SMALL)
+            label("minutes (0 turns automatic refresh and notifications off)")
+        }
         row {
             val btn = JButton("Test connection")
             btn.addActionListener {

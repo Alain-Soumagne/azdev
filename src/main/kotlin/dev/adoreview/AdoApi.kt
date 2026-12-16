@@ -11,19 +11,37 @@ data class RepoRef(val project: String, val repo: String) {
     override fun toString() = "$project/$repo"
 }
 
+/** vote: 10 approved, 5 approved with suggestions, 0 none, -5 waiting for author, -10 rejected. */
+data class Reviewer(val name: String, val vote: Int, val id: String = "", val required: Boolean = false)
+
 data class PullRequest(
     val repo: RepoRef, val id: Int, val title: String, val description: String, val author: String,
-    val source: String, val target: String, val isDraft: Boolean, val reviewers: List<Pair<String, Int>>
+    val source: String, val target: String, val isDraft: Boolean, val reviewers: List<Reviewer>,
+    val authorId: String = "", val repoId: String = "", val created: String = "",
+    val mergeStatus: String = "", val sourceCommit: String = "",
 ) {
+    val hasConflicts get() = mergeStatus == "conflicts"
     val sourceBranch get() = source.removePrefix("refs/heads/")
     val targetBranch get() = target.removePrefix("refs/heads/")
 }
 
 data class Iteration(val id: Int, val sourceCommit: String, val baseCommit: String)
 
-data class Change(val path: String, val originalPath: String, val type: String, val trackingId: Int)
+data class Change(val path: String, val originalPath: String, val type: String, val trackingId: Int, val objectId: String = "")
 
-data class Comment(val id: Int, val author: String, val date: String, val content: String)
+data class Comment(val id: Int, val author: String, val date: String, val content: String, val authorId: String = "")
+
+data class Person(val id: String, val name: String)
+
+data class Build(
+    val id: Int, val number: String, val pipeline: String, val status: String, val result: String,
+    val branch: String, val time: String, val requestedFor: String,
+) {
+    /** What to show: the result once finished, the progress before that. */
+    val state get() = result.ifEmpty { status }
+}
+
+data class WorkItem(val id: Int, val type: String, val title: String, val state: String)
 
 /** Line range in one side of a diff. Lines and offsets are 1-based, like the server's. */
 data class Anchor(val rightSide: Boolean, val startLine: Int, val endLine: Int, val endOffset: Int)
@@ -37,7 +55,7 @@ data class CommentThread(
 /** Azure DevOps Server 2022 REST API (version 7.0). All calls block: never call from the UI thread. */
 class AdoApi(collectionUrl: String, private val transport: (method: String, url: String, body: String?) -> RawHttp.Response) {
     private val base = collectionUrl.trimEnd('/')
-    private var myId: String? = null
+    private var myself: Person? = null
 
     private fun seg(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
     private fun git(r: RepoRef) = "$base/${seg(r.project)}/_apis/git/repositories/${seg(r.repo)}"
@@ -60,27 +78,39 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
     private fun toPr(repo: RepoRef, o: JsonObject) = PullRequest(
         repo, o.int("pullRequestId"), o.str("title"), o.str("description"), o.obj("createdBy")?.str("displayName").orEmpty(),
         o.str("sourceRefName"), o.str("targetRefName"), o.get("isDraft")?.asBoolean == true,
-        o.objects("reviewers").map { it.str("displayName") to it.int("vote") }
+        o.objects("reviewers").map {
+            Reviewer(it.str("displayName"), it.int("vote"), it.str("id"), it.get("isRequired")?.asBoolean == true)
+        },
+        o.obj("createdBy")?.str("id").orEmpty(), o.obj("repository")?.str("id").orEmpty(), o.str("creationDate"),
+        o.str("mergeStatus"), o.obj("lastMergeSourceCommit")?.str("commitId").orEmpty(),
     )
 
-    fun latestIteration(p: PullRequest): Iteration {
-        val last = call("GET", "${pr(p)}/iterations").objects("value").maxByOrNull { it.int("id") }
-            ?: throw AdoException("This pull request has no iteration yet.")
-        val source = last.obj("sourceRefCommit")?.str("commitId").orEmpty()
-        val base = (last.obj("commonRefCommit") ?: last.obj("targetRefCommit"))?.str("commitId").orEmpty()
-        return Iteration(last.int("id"), source, base)
-    }
+    /** The signed-in user, asked once. */
+    fun me(): Person = myself ?: call("GET", "$base/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1")
+        .obj("authenticatedUser")?.let { Person(it.str("id"), it.str("providerDisplayName")) }
+        ?.takeIf { it.id.isNotEmpty() }?.also { myself = it }
+        ?: throw AdoException("Cannot read your user id.")
 
-    fun changes(p: PullRequest, iteration: Iteration): List<Change> {
+    /** Every push to the source branch, oldest first. */
+    fun iterations(p: PullRequest): List<Iteration> = call("GET", "${pr(p)}/iterations").objects("value").map {
+        val source = it.obj("sourceRefCommit")?.str("commitId").orEmpty()
+        val base = (it.obj("commonRefCommit") ?: it.obj("targetRefCommit"))?.str("commitId").orEmpty()
+        Iteration(it.int("id"), source, base)
+    }.sortedBy { it.id }.ifEmpty { throw AdoException("This pull request has no iteration yet.") }
+
+    fun latestIteration(p: PullRequest): Iteration = iterations(p).last()
+
+    /** Files changed by the pull request, or since the iteration [compareTo] when it is not 0. */
+    fun changes(p: PullRequest, iteration: Iteration, compareTo: Int = 0): List<Change> {
         val all = mutableListOf<Change>()
         var skip = 0
         while (true) {
-            val page = call("GET", "${pr(p)}/iterations/${iteration.id}/changes?\$top=1000&\$skip=$skip")
+            val page = call("GET", "${pr(p)}/iterations/${iteration.id}/changes?\$top=1000&\$skip=$skip&\$compareTo=$compareTo")
             page.objects("changeEntries").forEach {
                 val item = it.obj("item") ?: return@forEach
                 if (item.get("isFolder")?.asBoolean == true) return@forEach
                 val path = item.str("path").ifEmpty { it.str("originalPath") }
-                all += Change(path, it.str("originalPath").ifEmpty { path }, it.str("changeType"), it.int("changeTrackingId"))
+                all += Change(path, it.str("originalPath").ifEmpty { path }, it.str("changeType"), it.int("changeTrackingId"), item.str("objectId"))
             }
             val next = page.int("nextSkip")
             if (next <= skip) return all
@@ -96,13 +126,18 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
         return o.str("content").removePrefix("﻿").replace("\r\n", "\n").replace('\r', '\n')
     }
 
-    fun threads(p: PullRequest, iteration: Iteration): List<CommentThread> =
-        call("GET", "${pr(p)}/threads?\$iteration=${iteration.id}&\$baseIteration=0").objects("value")
+    /** Discussions of the pull request; with [iteration], lines are placed as of that push. */
+    fun threads(p: PullRequest, iteration: Iteration? = null): List<CommentThread> =
+        call("GET", "${pr(p)}/threads" + (iteration?.let { "?\$iteration=${it.id}&\$baseIteration=0" } ?: "")).objects("value")
             .filter { it.get("isDeleted")?.asBoolean != true }
             .mapNotNull { t ->
                 val comments = t.objects("comments")
                     .filter { it.get("isDeleted")?.asBoolean != true && it.str("commentType") != "system" }
-                    .map { Comment(it.int("id"), it.obj("author")?.str("displayName").orEmpty(), it.str("publishedDate"), it.str("content")) }
+                    .map {
+                        val author = it.obj("author")
+                        Comment(it.int("id"), author?.str("displayName").orEmpty(), it.str("publishedDate"),
+                            it.str("content"), author?.str("id").orEmpty())
+                    }
                 if (comments.isEmpty()) return@mapNotNull null
                 val context = t.obj("threadContext")
                 val right = context?.obj("rightFileStart") != null
@@ -142,12 +177,39 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
         call("PATCH", "${pr(p)}/threads/${thread.id}", json("status" to status))
     }
 
-    /** vote: 10 approved, 5 approved with suggestions, 0 reset, -5 waiting for author, -10 rejected. */
+    fun editComment(p: PullRequest, thread: CommentThread, comment: Comment, text: String) {
+        call("PATCH", "${pr(p)}/threads/${thread.id}/comments/${comment.id}", json("content" to text))
+    }
+
+    fun deleteComment(p: PullRequest, thread: CommentThread, comment: Comment) {
+        call("DELETE", "${pr(p)}/threads/${thread.id}/comments/${comment.id}")
+    }
+
+    /** vote: see [Reviewer]. */
     fun vote(p: PullRequest, vote: Int) {
-        val id = myId ?: call("GET", "$base/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1")
-            .obj("authenticatedUser")?.str("id")?.also { myId = it }
-            ?: throw AdoException("Cannot read your user id.")
-        call("PUT", "${pr(p)}/reviewers/$id", json("vote" to vote))
+        call("PUT", "${pr(p)}/reviewers/${me().id}", json("vote" to vote))
+    }
+
+    /** Latest builds of a repository, of one [ref] (refs/...) when given. */
+    fun builds(repo: RepoRef, repoId: String, ref: String? = null, top: Int = 30): List<Build> = call(
+        "GET", "$base/${seg(repo.project)}/_apis/build/builds?repositoryId=${seg(repoId)}&repositoryType=TfsGit" +
+                "&queryOrder=queueTimeDescending&\$top=$top" + (ref?.let { "&branchName=${seg(it)}" } ?: "")
+    ).objects("value").map {
+        Build(it.int("id"), it.str("buildNumber"), it.obj("definition")?.str("name").orEmpty(), it.str("status"),
+            it.str("result"), it.str("sourceBranch"), it.str("finishTime").ifEmpty { it.str("queueTime") },
+            it.obj("requestedFor")?.str("displayName").orEmpty())
+    }
+
+    /** Work items linked to the pull request. */
+    fun workItems(p: PullRequest): List<WorkItem> {
+        val ids = call("GET", "${pr(p)}/workitems").objects("value").map { it.int("id") }.filter { it > 0 }.take(200)
+        if (ids.isEmpty()) return emptyList()
+        return call("GET", "$base/_apis/wit/workitems?ids=${ids.joinToString(",")}" +
+                "&fields=System.Title,System.State,System.WorkItemType").objects("value").map {
+            val fields = it.obj("fields")
+            WorkItem(it.int("id"), fields?.str("System.WorkItemType").orEmpty(), fields?.str("System.Title").orEmpty(),
+                fields?.str("System.State").orEmpty())
+        }
     }
 
     fun branches(repo: RepoRef): List<String> =
