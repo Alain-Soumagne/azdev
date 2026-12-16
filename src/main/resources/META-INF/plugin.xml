@@ -11,15 +11,39 @@
                                  id="dev.adoreview.settings" displayName="Azure DevOps Server"/>
         <toolWindow id="Azure PRs" anchor="bottom" icon="AllIcons.Vcs.Merge"
                     factoryClass="dev.adoreview.PrToolWindowFactory"/>
+        <toolWindow id="Branch Graph" anchor="left" icon="/icons/graph.svg" canCloseContents="false"
+                    factoryClass="dev.adoreview.GraphToolWindowFactory"/>
         <notificationGroup id="Azure DevOps Server Review" displayType="BALLOON"/>
         <fileEditorProvider implementation="dev.adoreview.ReviewEditorProvider"/>
         <fileEditorProvider implementation="dev.adoreview.GraphEditorProvider"/>
         <diff.DiffExtension implementation="dev.adoreview.CommentDiffExtension"/>
     </extensions>
+    <projectListeners>
+        <listener class="dev.adoreview.GraphToolWindowListener" topic="com.intellij.openapi.wm.ex.ToolWindowManagerListener"/>
+    </projectListeners>
     <actions>
         <action id="adoreview.AddComment" class="dev.adoreview.AddCommentAction" icon="AllIcons.General.Add"
-                text="Add PR Comment (Alt+Shift+C)" description="Comment the current line or the selected lines">
+                text="Add PR Comment" description="Comment the current line or the selected lines">
             <add-to-group group-id="Diff.EditorPopupMenu" anchor="first"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift C"/>
+        </action>
+        <action id="adoreview.CommentWithCode" class="dev.adoreview.CommentWithCodeAction" icon="AllIcons.Actions.Edit"
+                text="Add PR Comment with This Code" description="Start a comment with the selected lines, to correct them">
+            <add-to-group group-id="Diff.EditorPopupMenu" anchor="after" relative-to-action="adoreview.AddComment"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift S"/>
+        </action>
+        <action id="adoreview.MarkViewed" class="dev.adoreview.MarkViewedAction"
+                text="Mark as Viewed and Open Next File">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift V"/>
+        </action>
+        <action id="adoreview.NextComment" class="dev.adoreview.NextCommentAction" text="Next PR Comment">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift N"/>
+        </action>
+        <action id="adoreview.PreviousComment" class="dev.adoreview.PreviousCommentAction" text="Previous PR Comment">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift P"/>
+        </action>
+        <action id="adoreview.ToggleComments" class="dev.adoreview.ToggleCommentsAction" text="Show or Hide PR Comments">
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift K"/>
         </action>
     </actions>
 </idea-plugin>

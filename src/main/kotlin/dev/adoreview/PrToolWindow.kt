@@ -27,7 +27,8 @@ import javax.swing.event.DocumentEvent
 class PrToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = PrPanel(project)
-        listOf("Pull Requests" to panel, "Work Items" to WorkItemsPanel(project), "Pipelines" to PipelinesPanel(project))
+        listOf("Pull Requests" to panel, "Work Items" to WorkItemsPanel(project), "Pipelines" to PipelinesPanel(project),
+            "Tags" to TagsPanel(project, toolWindow.disposable))
             .forEach { (name, view) ->
                 val content = ContentFactory.getInstance().createContent(view, name, false)
                 content.isCloseable = false
@@ -78,7 +79,7 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
         val actions = toolbar(this,
             action("Branch Graph", AllIcons.Vcs.Branch) { openGraph(project) },
             tfsMenu { list.selectedValue?.pr?.repo ?: inbox.repositories.keys.firstOrNull() },
-            action("Create Pull Request", AllIcons.General.Add) { createPr() },
+            action("Create Pull Request", AllIcons.General.Add) { createPullRequest(project, list.selectedValue?.pr?.repo) },
             action("Refresh", AllIcons.Actions.Refresh) { inbox.refresh(); detail.reload() },
             action("Settings", AllIcons.General.Settings) {
                 ShowSettingsUtil.getInstance().showSettingsDialog(project, AdoConfigurable::class.java)
@@ -155,32 +156,34 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
         }
         all.firstOrNull { selectedKey == it.pr.repo to it.pr.id }?.let { detail.update(it.pr) }
     }
+}
 
-    private fun createPr() {
-        background(project, "Loading branches", {
-            val found = GitRemotes.detect(project)
-            val entry = list.selectedValue?.pr?.repo?.let { r -> found[r]?.let { r to it } }
-                ?: found.entries.firstOrNull()?.toPair()
-                ?: throw AdoException("No Azure DevOps remote found in this project.")
-            val api = AdoApi.current()
-            val template = findTemplate(java.io.File(entry.second.root.path))
-            Triple(entry, api.branches(entry.first), api.defaultBranch(entry.first) to template)
-        }) { (entry, branches, defaults) ->
-            val (default, template) = defaults
-            val (repo, local) = entry
-            val dialog = CreatePrDialog(project, repo, branches, local.currentBranchName, default, template)
-            if (!dialog.showAndGet()) return@background
-            val source = dialog.source.selectedItem as String
-            val target = dialog.target.selectedItem as String
-            val title = dialog.titleField.text.trim()
-            val description = dialog.description.text
-            val draft = dialog.draft.isSelected
-            background(project, "Creating pull request", {
-                AdoApi.current().createPullRequest(repo, source, target, title, description, draft)
-            }) { id ->
-                notify(project, "Pull request !$id created.")
-                inbox.refresh()
-            }
+/** Asks for the details of a new pull request; [sourceBranch] is preselected, else the checked out branch. */
+fun createPullRequest(project: Project, preferred: RepoRef?, sourceBranch: String? = null, done: () -> Unit = {}) {
+    background(project, "Loading branches", {
+        val found = GitRemotes.detect(project)
+        val entry = preferred?.let { r -> found[r]?.let { r to it } }
+            ?: found.entries.firstOrNull()?.toPair()
+            ?: throw AdoException("No Azure DevOps remote found in this project.")
+        val api = AdoApi.current()
+        val template = findTemplate(java.io.File(entry.second.root.path))
+        Triple(entry, api.branches(entry.first), api.defaultBranch(entry.first) to template)
+    }) { (entry, branches, defaults) ->
+        val (default, template) = defaults
+        val (repo, local) = entry
+        val dialog = CreatePrDialog(project, repo, branches, sourceBranch ?: local.currentBranchName, default, template)
+        if (!dialog.showAndGet()) return@background
+        val source = dialog.source.selectedItem as String
+        val target = dialog.target.selectedItem as String
+        val title = dialog.titleField.text.trim()
+        val description = dialog.description.text
+        val draft = dialog.draft.isSelected
+        background(project, "Creating pull request", {
+            AdoApi.current().createPullRequest(repo, source, target, title, description, draft)
+        }) { id ->
+            notify(project, "Pull request !$id created.")
+            Inbox.get(project).refresh()
+            done()
         }
     }
 }

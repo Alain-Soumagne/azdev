@@ -23,7 +23,8 @@ class AdoSession(
         val target = URI(url)
         // Never replay a write after a network error: it could post a comment twice.
         // Check the connection with a harmless read first instead.
-        if (method != "GET") exchange("GET", URI(base.toString().trimEnd('/') + "/_apis/connectionData"), null)
+        // That read reconnects if the server has dropped the idle connection.
+        if (method != "GET") send("GET", base.toString().trimEnd('/') + "/_apis/connectionData")
         return try {
             exchange(method, target, body)
         } catch (e: IOException) {

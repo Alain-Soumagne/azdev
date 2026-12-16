@@ -144,7 +144,10 @@ class Inbox(private val project: Project) : Disposable {
         if (first) return
         for (item in items) {
             val old = before[item.pr.repo to item.pr.id]
-            if (item.section == Section.TO_REVIEW && old?.section != Section.TO_REVIEW) {
+            // Taking my own vote back puts it in this section again: that is no news.
+            val unvoted = old != null && old.pr.sourceCommit == item.pr.sourceCommit &&
+                    old.pr.reviewers.any { it.id == me.id && it.vote != 0 }
+            if (item.section == Section.TO_REVIEW && old?.section != Section.TO_REVIEW && !unvoted) {
                 announce(item.pr, if (item.updated) "New changes to review" else "New pull request to review",
                     "!${item.pr.id} ${item.pr.title} (${item.pr.author})")
             }

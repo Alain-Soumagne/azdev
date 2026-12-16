@@ -35,11 +35,12 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     private val title = JBLabel().apply { font = JBUI.Fonts.label(15f).asBold(); minimumSize = Dimension(0, 0) }
     private val meta = JPanel().apply { layout = BoxLayout(this, BoxLayout.X_AXIS); isOpaque = false }
     private val people = Reviewers()
-    private val approve = JButton("Approve").apply { putClientProperty("JButton.buttonType", null) }
-    private val vote = JButton("Vote", AllIcons.General.ArrowDown).apply { horizontalTextPosition = SwingConstants.LEFT }
+    private val approve = JButton("Approve")
+    private var myVote = 0
+    private val vote = JButton("Vote", AllIcons.General.ArrowDown)
     private val checkout = JButton("Checkout", AllIcons.Actions.CheckOut)
     private val web = JButton("Open in TFS", AllIcons.General.Web)
-    private val finish = JButton("Complete", AllIcons.General.ArrowDown).apply { horizontalTextPosition = SwingConstants.LEFT }
+    private val finish = JButton("Complete", AllIcons.General.ArrowDown)
     private val addPeople = ActionLink("Reviewers") {}
     private var blockers: List<String> = emptyList()
 
@@ -72,7 +73,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         add(content(), "content")
         setUpFiles()
         setUpThreads()
-        approve.addActionListener { castVote(10) }
+        approve.addActionListener { castVote(if (myVote == 0) 10 else 0) }
         vote.addActionListener {
             popup(vote, 0, vote.height, *listOf(10, 5, -5, -10, 0).map { v ->
                 action(if (v == 0) "Reset vote" else voteLabel(v)) { castVote(v) }
@@ -217,6 +218,25 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         meta.revalidate()
         meta.repaint()
         people.show(p.reviewers)
+        showMyVote(p.reviewers.firstOrNull { it.id == Inbox.get(project).me.id }?.vote ?: 0)
+    }
+
+    /** The main button tells what I voted, and takes that vote back. */
+    private fun showMyVote(value: Int) {
+        myVote = value
+        val voted = value != 0
+        approve.text = if (voted) "${voteLabel(value)} · Undo" else "Approve"
+        approve.icon = when {
+            !voted -> null
+            value > 0 -> AllIcons.General.InspectionsOK
+            value == -5 -> AllIcons.General.Warning
+            else -> AllIcons.General.Error
+        }
+        approve.toolTipText = if (voted) "Your vote: ${voteLabel(value)}. Click to remove it." else "Approve this pull request"
+        approve.putClientProperty("JButton.backgroundColor", if (voted) Palette.tint(Palette.vote(value)) else null)
+        approve.putClientProperty("JButton.borderColor", if (voted) Palette.vote(value) else null)
+        approve.revalidate()
+        approve.repaint()
     }
 
     private fun showReview(r: Review) {
@@ -266,6 +286,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             val r = review ?: return
             val change = selected() ?: return
             r.setViewed(change, !r.isViewed(change))
+            if (r.isViewed(change)) closeIfAllViewed(project, r)
         }
         onActivate(fileList, ::open)
         fileList.addKeyListener(object : KeyAdapter() {
@@ -334,7 +355,8 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         val r = review ?: return
         background(project, "Voting", { AdoApi.current().vote(r.pr, value) }) {
             if (value != 0) r.markReviewed()
-            notify(project, "Vote saved on !${r.pr.id}: ${voteLabel(value)}")
+            if (pr?.repo == r.pr.repo && pr?.id == r.pr.id) showMyVote(value)
+            notify(project, if (value == 0) "Vote removed on !${r.pr.id}" else "Vote saved on !${r.pr.id}: ${voteLabel(value)}")
             refreshInbox()
         }
     }

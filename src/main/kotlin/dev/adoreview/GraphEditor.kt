@@ -1,9 +1,21 @@
 package dev.adoreview
 
 import com.intellij.diff.DiffContentFactory
+import git4idea.repo.GitRepositoryChangeListener
+import git4idea.repo.GitRemote
+import com.intellij.openapi.wm.ex.ToolWindowManagerListener
+import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.openapi.wm.ToolWindowFactory
+import com.intellij.openapi.wm.ToolWindow
+import com.intellij.openapi.vfs.VfsUtil
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.actionSystem.Separator
+import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.diff.DiffManager
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.icons.AllIcons
+import com.intellij.ide.util.PropertiesComponent
 import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.fileEditor.FileEditor
@@ -53,6 +65,21 @@ class GraphFile : LightVirtualFile("Branch Graph") {
     init { isWritable = false }
 }
 
+/** The left stripe button: it opens the graph in the editor area, where there is room for it. */
+class GraphToolWindowFactory : ToolWindowFactory, DumbAware {
+    override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {}
+}
+
+class GraphToolWindowListener(private val project: Project) : ToolWindowManagerListener {
+    override fun toolWindowShown(toolWindow: ToolWindow) {
+        if (toolWindow.id != "Branch Graph") return
+        ApplicationManager.getApplication().invokeLater({
+            toolWindow.hide()
+            openGraph(project)
+        }, project.disposed)
+    }
+}
+
 fun openGraph(project: Project) {
     val manager = FileEditorManager.getInstance(project)
     val file = manager.openFiles.firstOrNull { it is GraphFile } ?: GraphFile()
@@ -79,14 +106,40 @@ private class GraphEditor(project: Project, private val file: VirtualFile) : Use
     override fun addPropertyChangeListener(listener: PropertyChangeListener) {}
     override fun removePropertyChangeListener(listener: PropertyChangeListener) {}
     override fun dispose() {}
+
+    init {
+        // Whatever changes the repository, from this graph or elsewhere, shows at once.
+        val later = Timer(300) { panel.load() }.apply { isRepeats = false }
+        project.messageBus.connect(this).subscribe(GitRepository.GIT_REPO_CHANGE, GitRepositoryChangeListener {
+            ApplicationManager.getApplication().invokeLater(later::restart, project.disposed)
+        })
+    }
 }
 
-private fun git(project: Project, repository: GitRepository, command: GitCommand, vararg parameters: String): String {
+fun git(project: Project, repository: GitRepository, command: GitCommand, vararg parameters: String): String {
     val handler = GitLineHandler(project, repository.root, command)
     handler.addParameters(*parameters)
     handler.setSilent(true)
     handler.setStdoutSuppressed(true)
     return Git.getInstance().runCommand(handler).getOutputOrThrow()
+}
+
+/** Runs a Git command that changes the repository; [done] is called whether it succeeds or not. */
+fun runGit(
+    project: Project, repository: GitRepository, title: String, command: GitCommand, parameters: List<String>,
+    remote: GitRemote? = null, done: () -> Unit,
+) {
+    FileDocumentManager.getInstance().saveAllDocuments()
+    background(project, title, {
+        val handler = GitLineHandler(project, repository.root, command)
+        remote?.let { handler.setUrls(it.urls) }
+        handler.addParameters(parameters)
+        val result = Git.getInstance().runCommand(handler)
+        // Also after a failure: a conflict leaves files to resolve.
+        repository.update()
+        VfsUtil.markDirtyAndRefresh(false, true, true, repository.root)
+        if (!result.success()) throw AdoException(result.errorOutputAsJoinedString)
+    }, { done() }) { done() }
 }
 
 private data class Loaded(val commits: List<Commit>, val rows: List<GraphRow>)
@@ -96,6 +149,7 @@ private data class FileChange(val status: String, val path: String, val original
 private val LANES = listOf(0x3B82F6, 0xF97316, 0x22C55E, 0xA855F7, 0xEC4899, 0x14B8A6, 0xEAB308, 0xEF4444)
 private fun laneColor(index: Int) = Color(LANES[index % LANES.size])
 private const val MESSAGE_WIDTH = 360
+private const val COLUMN_WIDTH = "adoreview.graph.column."
 private val DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
 
 private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) {
@@ -103,6 +157,7 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
     private var data = Loaded(emptyList(), emptyList())
     private var limit = PAGE
     private var requested = 0
+    private var graphWidth = 70
 
     private val repositories = git4idea.repo.GitRepositoryManager.getInstance(project).repositories
     private val repositoryBox = ComboBox(repositories.toTypedArray()).apply {
@@ -181,7 +236,7 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
         load()
     }
 
-    private fun load() {
+    fun load() {
         val current = repository
         if (current == null) {
             table.emptyText.text = "No Git repository in this project"
@@ -199,7 +254,7 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
             data = loaded
             model.fireTableDataChanged()
             val lanes = (loaded.rows.maxOfOrNull { row -> row.edges.maxOfOrNull { maxOf(it.from, it.to) } ?: 0 } ?: 0) + 1
-            fixWidth(0, lanes.coerceIn(3, 14) * 18 + 16)
+            graphWidth = lanes.coerceIn(3, 14) * 18 + 16
             fitColumns()
             val order = mapOf(RefKind.LOCAL to 0, RefKind.REMOTE to 1, RefKind.TAG to 2)
             refModel.replaceAll(loaded.commits.flatMapIndexed { i, c -> c.refs.filter { it.kind != RefKind.HEAD }.map { it to i } }
@@ -240,19 +295,41 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
         return inbox.items.map { it.pr }.filter { it.repo == here && it.sourceBranch in branches }
     }
 
-    private fun fixWidth(column: Int, width: Int) = table.columnModel.getColumn(column).run {
-        maxWidth = JBUI.scale(width)
-        minWidth = JBUI.scale(width)
-        preferredWidth = JBUI.scale(width)
+    /** A width chosen by dragging a column, kept for the next time. */
+    private fun savedWidth(column: Int) =
+        PropertiesComponent.getInstance().getInt("$COLUMN_WIDTH$column", 0).takeIf { it > 0 }?.let { JBUI.scale(it) }
+
+    private fun saveWidths() = (0 until table.columnCount).forEach { column ->
+        val width = table.columnModel.getColumn(column).width
+        // The message takes what is left, and a hidden column has no width to remember.
+        if (column != 1 && width > 0) {
+            PropertiesComponent.getInstance().setValue("$COLUMN_WIDTH$column", JBUI.unscale(width), 0)
+        }
+    }
+
+    private fun setWidth(column: Int, width: Int) = table.columnModel.getColumn(column).run {
+        minWidth = 0
+        maxWidth = if (width == 0) 0 else Int.MAX_VALUE
+        if (width > 0) minWidth = JBUI.scale(40)
+        preferredWidth = width
+        this.width = width
     }
 
     /** The message comes first: hash, then date, then author make room for it. */
     private fun fitColumns() {
-        var free = table.width - table.columnModel.getColumn(0).width - JBUI.scale(MESSAGE_WIDTH)
-        listOf(2 to 120, 3 to 130, 4 to 80).forEach { (column, width) ->
-            free -= JBUI.scale(width)
-            fixWidth(column, if (free >= 0) width else 0)
+        val graph = savedWidth(0) ?: JBUI.scale(graphWidth)
+        setWidth(0, graph)
+        var free = table.width - graph - JBUI.scale(MESSAGE_WIDTH)
+        var used = graph
+        listOf(2 to 120, 3 to 130, 4 to 80).forEach { (column, default) ->
+            val width = savedWidth(column) ?: JBUI.scale(default)
+            free -= width
+            setWidth(column, if (free >= 0) width else 0)
+            if (free >= 0) used += width
         }
+        setWidth(1, maxOf(table.width - used, JBUI.scale(120)))
+        table.revalidate()
+        table.tableHeader.repaint()
     }
 
     private fun setUpTable() {
@@ -261,10 +338,21 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
         table.intercellSpacing = Dimension(0, 0)
         table.selectionModel.selectionMode = ListSelectionModel.SINGLE_SELECTION
         table.tableHeader.reorderingAllowed = false
-        table.autoResizeMode = JTable.AUTO_RESIZE_SUBSEQUENT_COLUMNS
-        fixWidth(0, 70)
-        table.columnModel.getColumn(1).preferredWidth = JBUI.scale(800)
+        // Dragging the edge of a column trades width with its neighbour only.
+        table.autoResizeMode = JTable.AUTO_RESIZE_NEXT_COLUMN
         fitColumns()
+        // Compare widths around the gesture: the header does not always say which column is being resized.
+        val drag = object : MouseAdapter() {
+            private var before = emptyList<Int>()
+            private fun widths() = (0 until table.columnCount).map { table.columnModel.getColumn(it).width }
+            override fun mousePressed(e: MouseEvent) {
+                before = widths()
+            }
+            override fun mouseReleased(e: MouseEvent) {
+                if (widths() != before) saveWidths()
+            }
+        }
+        table.tableHeader.addMouseListener(drag)
         table.addComponentListener(object : ComponentAdapter() {
             override fun componentResized(e: ComponentEvent) = fitColumns()
         })
@@ -287,33 +375,167 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
     private fun commitMenu(commit: Commit, x: Int, y: Int) {
         val current = repository ?: return
         val here = repo
-        val links = WebLinks.current()
         val brancher = GitBrancher.getInstance(project)
-        val actions = mutableListOf(*webActions("Commit ") { here?.let { links.commit(it, commit.hash) } })
-        actions += action("Copy Commit Hash", AllIcons.Actions.Copy) { copy(commit.hash) }
-        for (ref in commit.refs.filter { it.kind == RefKind.LOCAL || it.kind == RefKind.REMOTE }) {
-            val name = if (ref.kind == RefKind.REMOTE) ref.name.substringAfter('/') else ref.name
-            actions += action("Checkout $name", AllIcons.Actions.CheckOut) {
-                val remote = here
-                if (ref.kind == RefKind.REMOTE && remote != null) checkoutBranch(project, remote, name, ::load)
-                else brancher.checkout(name, false, listOf(current), Runnable { load() })
-            }
-            if (here != null) actions += action("Open Branch $name in TFS", AllIcons.General.Web) {
-                BrowserUtil.browse(links.branch(here, name))
+        val repositories = listOf(current)
+        val head = current.currentBranchName
+        val short = commit.hash.take(8)
+        val actions = mutableListOf<AnAction>()
+        fun separate() = actions.add(Separator.getInstance())
+
+        for (ref in commit.refs.filter { it.kind != RefKind.HEAD }) {
+            actions += DefaultActionGroup(refActions(ref)).apply {
+                templatePresentation.text = if (ref.kind == RefKind.TAG) "Tag ${ref.name}" else ref.name
+                templatePresentation.icon = if (ref.kind == RefKind.TAG) AllIcons.Nodes.Tag else AllIcons.Vcs.Branch
+                isPopup = true
             }
         }
         pullRequestsAt(commit).forEach { pr ->
-            actions += action("Open Pull Request !${pr.id} in TFS", AllIcons.Vcs.Merge) {
-                BrowserUtil.browse(links.pullRequest(pr.repo, pr.id))
+            actions += action("Show Pull Request !${pr.id}", AllIcons.Vcs.Merge) {
+                ToolWindowManager.getInstance(project).getToolWindow("Azure PRs")?.activate { inbox.onShow?.invoke(pr) }
             }
+        }
+        if (actions.isNotEmpty()) separate()
+
+        actions += action("Checkout This Commit", AllIcons.Actions.CheckOut) {
+            brancher.checkout(commit.hash, true, repositories, Runnable { load() })
         }
         actions += action("New Branch from Here...", AllIcons.General.Add) {
-            val name = Messages.showInputDialog(project, "Branch name:", "New Branch from ${commit.hash.take(8)}", null)?.trim()
-            if (!name.isNullOrEmpty()) {
-                brancher.checkoutNewBranchStartingFrom(name, commit.hash, listOf(current), Runnable { load() })
+            ask("Branch name:", "New Branch from $short")?.let {
+                brancher.checkoutNewBranchStartingFrom(it, commit.hash, repositories, Runnable { load() })
             }
         }
+        actions += action("New Tag Here...", AllIcons.Nodes.Tag) {
+            ask("Tag name:", "New Tag on $short")?.let { brancher.createNewTag(it, commit.hash, repositories, Runnable { load() }) }
+        }
+        if (head != null) {
+            separate()
+            actions += action("Cherry-Pick Commit onto $head", AllIcons.Actions.MoveDown) {
+                if (confirm("Cherry-Pick", "Apply commit $short on $head?")) {
+                    runGit("Cherry-picking $short", GitCommand.CHERRY_PICK, mainLine(commit) + commit.hash)
+                }
+            }
+            actions += action("Revert Commit", AllIcons.Actions.Rollback) {
+                if (confirm("Revert", "Create a commit on $head that undoes $short?")) {
+                    runGit("Reverting $short", GitCommand.REVERT, listOf("--no-edit") + mainLine(commit) + commit.hash)
+                }
+            }
+            actions += action("Merge This Commit into $head", AllIcons.Vcs.Merge) {
+                if (confirm("Merge", "Merge $short into $head?")) {
+                    runGit("Merging $short", GitCommand.MERGE, listOf("--no-edit", commit.hash))
+                }
+            }
+            actions += action("Rebase $head onto This Commit", AllIcons.Vcs.Branch) {
+                if (confirm("Rebase", "Rebase $head onto $short? This rewrites its commits.")) {
+                    brancher.rebase(repositories, commit.hash)
+                }
+            }
+            actions += DefaultActionGroup(listOf(
+                "Soft (keep changes staged)" to "--soft",
+                "Mixed (keep changes, unstaged)" to "--mixed",
+                "Hard (discard changes)" to "--hard",
+            ).map { (label, mode) ->
+                action(label) {
+                    val warning = if (mode == "--hard") " Uncommitted changes are lost for good." else ""
+                    if (confirm("Reset", "Move $head to $short?$warning")) {
+                        runGit("Resetting $head", GitCommand.RESET, listOf(mode, commit.hash))
+                    }
+                }
+            }).apply {
+                templatePresentation.text = "Reset $head to Here"
+                isPopup = true
+            }
+        }
+        separate()
+        actions += action("Copy Commit Hash", AllIcons.Actions.Copy) { copy(commit.hash) }
+        actions += action("Copy Commit Message", AllIcons.Actions.Copy) { copy(commit.subject) }
+        actions += webActions("Commit ") { here?.let { WebLinks.current().commit(it, commit.hash) } }
         popup(table, x, y, *actions.toTypedArray())
+    }
+
+    /** What can be done with one branch or tag. */
+    private fun refActions(ref: Ref): List<AnAction> {
+        val current = repository ?: return emptyList()
+        val here = repo
+        val brancher = GitBrancher.getInstance(project)
+        val repositories = listOf(current)
+        val head = current.currentBranchName
+        val name = ref.name
+        val remote = current.remotes.firstOrNull { it.name == "origin" } ?: current.remotes.firstOrNull()
+        val actions = mutableListOf<AnAction>()
+        if (ref.kind == RefKind.TAG) {
+            actions += action("Checkout Tag", AllIcons.Actions.CheckOut) {
+                brancher.checkout("refs/tags/$name", true, repositories, Runnable { load() })
+            }
+            if (remote != null) actions += action("Push Tag to ${remote.name}", AllIcons.Vcs.Push) {
+                if (confirm("Push Tag", "Push tag $name to ${remote.name}?")) {
+                    runGit("Pushing tag $name", GitCommand.PUSH, listOf(remote.name, "refs/tags/$name"), remote)
+                }
+            }
+            actions += action("Delete Local Tag", AllIcons.General.Remove) {
+                if (confirm("Delete Tag", "Delete the local tag $name?")) brancher.deleteTag(name, repositories)
+            }
+        } else {
+            val local = ref.kind == RefKind.LOCAL
+            val branch = if (local) name else name.substringAfter('/')
+            val isHead = local && name == head
+            if (!isHead) actions += action("Checkout", AllIcons.Actions.CheckOut) {
+                if (!local && here != null) checkoutBranch(project, here, branch, ::load)
+                else brancher.checkout(name, false, repositories, Runnable { load() })
+            }
+            if (isHead && remote != null) actions += action("Pull (Fast-Forward Only)", AllIcons.Actions.CheckOut) {
+                runGit("Pulling $name", GitCommand.PULL, listOf("--ff-only", remote.name, name), remote)
+            }
+            if (local && remote != null) actions += action("Push to ${remote.name}", AllIcons.Vcs.Push) {
+                if (confirm("Push", "Push $name to ${remote.name}?")) {
+                    runGit("Pushing $name", GitCommand.PUSH, listOf("--set-upstream", remote.name, name), remote)
+                }
+            }
+            if (!isHead && head != null) {
+                actions += action("Merge into $head", AllIcons.Vcs.Merge) {
+                    if (confirm("Merge", "Merge $name into $head?")) {
+                        current.branches.findBranchByName(name)?.let { brancher.merge(it, GitBrancher.DeleteOnMergeOption.NOTHING, repositories) }
+                    }
+                }
+                actions += action("Rebase $head onto This Branch", AllIcons.Vcs.Branch) {
+                    if (confirm("Rebase", "Rebase $head onto $name? This rewrites its commits.")) brancher.rebase(repositories, name)
+                }
+                actions += action("Compare with $head", AllIcons.Actions.Diff) { brancher.compare(name, repositories) }
+            }
+            if (here != null) actions += action("Create Pull Request...", AllIcons.General.Add) {
+                createPullRequest(project, here, branch)
+            }
+            actions += Separator.getInstance()
+            if (local) actions += action("Rename...", AllIcons.Actions.Edit) {
+                ask("New name:", "Rename $name", name)?.takeIf { it != name }?.let { brancher.renameBranch(name, it, repositories) }
+            }
+            if (local && !isHead) actions += action("Delete", AllIcons.General.Remove) {
+                if (confirm("Delete Branch", "Delete the local branch $name?")) brancher.deleteBranch(name, repositories)
+            }
+            if (!local) actions += action("Delete on Server...", AllIcons.General.Remove) {
+                if (confirm("Delete Remote Branch", "Delete $name on the server, for everyone?")) {
+                    brancher.deleteRemoteBranch(name, repositories)
+                }
+            }
+            if (here != null) actions += action("Open Branch in TFS", AllIcons.General.Web) {
+                BrowserUtil.browse(WebLinks.current().branch(here, branch))
+            }
+        }
+        actions += action("Copy Name", AllIcons.Actions.Copy) { copy(name) }
+        return actions
+    }
+
+    /** A merge commit is replayed or undone against the branch it was merged into. */
+    private fun mainLine(commit: Commit) = if (commit.parents.size > 1) listOf("-m", "1") else emptyList()
+
+    private fun confirm(title: String, question: String) =
+        Messages.showYesNoDialog(project, question, title, null) == Messages.YES
+
+    private fun ask(label: String, title: String, initial: String = "") =
+        Messages.showInputDialog(project, label, title, null, initial, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun runGit(title: String, command: GitCommand, parameters: List<String>, remote: GitRemote? = null) {
+        val current = repository ?: return
+        runGit(project, current, title, command, parameters, remote) { load() }
     }
 
     private fun setUpSide() {
@@ -331,6 +553,17 @@ private class GraphPanel(private val project: Project) : JPanel(BorderLayout()) 
         }
         refList.emptyText.text = "No branch"
         ListSpeedSearch.installOn(refList) { it.first.name }
+        refList.addMouseListener(object : MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) = menu(e)
+            override fun mouseReleased(e: MouseEvent) = menu(e)
+            private fun menu(e: MouseEvent) {
+                if (!e.isPopupTrigger) return
+                val index = refList.locationToIndex(e.point)
+                if (index < 0) return
+                refList.selectedIndex = index
+                popup(refList, e.x, e.y, *refActions(refModel.getElementAt(index).first).toTypedArray())
+            }
+        })
         refList.addListSelectionListener { if (!it.valueIsAdjusting) refList.selectedValue?.let { v -> select(v.second) } }
 
         fileList.cellRenderer = object : ColoredListCellRenderer<FileChange>() {

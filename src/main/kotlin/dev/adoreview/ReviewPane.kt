@@ -34,6 +34,7 @@ import javax.swing.*
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
 import javax.swing.text.Document
+import javax.swing.text.JTextComponent
 import javax.swing.text.PlainDocument
 
 private const val SHOWN_KEY = "adoreview.comments.shown"
@@ -66,17 +67,39 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         add(JBLabel("Comments").apply { border = JBUI.Borders.empty(6, 10) }, BorderLayout.NORTH)
         add(canvas, BorderLayout.CENTER)
         minimumSize = Dimension(JBUI.scale(220), 0)
-        isVisible = PropertiesComponent.getInstance().getBoolean(SHOWN_KEY, true)
     }
+
+    /** What the user asked for in this tab; null follows the saved choice and hides an empty column. */
+    private var asked: Boolean? = null
+
+    /** Whether the column was hidden when the comment being written was started. */
+    private var wasHidden = false
 
     var shown: Boolean
         get() = component.isVisible
         set(value) {
             PropertiesComponent.getInstance().setValue(SHOWN_KEY, value, true)
-            component.isVisible = value
-            component.parent?.revalidate()
+            asked = value
             render()
         }
+
+    private fun applyVisibility() {
+        val visible = draft != null || asked
+            ?: (PropertiesComponent.getInstance().getBoolean(SHOWN_KEY, true) &&
+                    (threads().isNotEmpty() || review.draftsOf(change).isNotEmpty()))
+        if (component.isVisible == visible) return
+        component.isVisible = visible
+        component.parent?.revalidate()
+    }
+
+    /** The comment being written is added or cancelled. */
+    private fun endDraft() {
+        draft = null
+        draftText = newDocument()
+        if (wasHidden && AdoSettings.get().state.recloseComments) asked = false
+        else if (wasHidden) asked = true
+        wasHidden = false
+    }
 
     init {
         canvas.addComponentListener(object : ComponentAdapter() {
@@ -90,6 +113,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         }
         val stop = review.onChange(::render)
         Disposer.register(this) { stop() }
+        applyVisibility()
     }
 
     override fun dispose() {}
@@ -105,20 +129,34 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         if (scrollTo != null) javax.swing.Timer(400) { scroll() }.apply { isRepeats = false }.start()
     }
 
-    fun startDraft(anchor: Anchor) {
+    /** [prefill] is added to the text of the new comment. */
+    fun startDraft(anchor: Anchor, prefill: String = "") {
         if (review.since != null && !anchor.rightSide) {
             notify(project, "Comment on the right side, or switch off 'Only changes since my review'.")
             return
         }
+        if (draft == null) wasHidden = !component.isVisible
         draft = anchor
         selected = null
-        if (!shown) shown = true else render()
-        SwingUtilities.invokeLater { draftField?.requestFocusInWindow() }
+        if (prefill.isNotEmpty()) {
+            val glue = if (draftText.length == 0) "" else "\n"
+            draftText.insertString(draftText.length, glue + prefill + "\n", null)
+        }
+        render()
+        // With quoted code, the caret waits at the end of the last line, inside the block.
+        val caret = if (prefill.isEmpty()) -1 else draftText.length - prefill.length - 1 + prefill.lastIndexOf('\n')
+        SwingUtilities.invokeLater {
+            draftField?.let {
+                if (caret in 0..it.document.length) it.caretPosition = caret
+                it.requestFocusInWindow()
+            }
+        }
     }
 
     private fun select(threadId: Int) {
         selected = threadId
-        if (!shown) shown = true else render()
+        asked = true
+        render()
     }
 
     /** Selects a discussion and brings its lines into view, once the editors exist. */
@@ -154,6 +192,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         .sortedWith(compareBy<CommentThread> { it.anchor?.startLine ?: 0 }.thenBy { it.id })
 
     private fun render() {
+        applyVisibility()
         draftField = null
         cards = threads().map { Card(it.anchor, it, threadCard(it)) }.toMutableList().apply {
             fun insert(card: Card) {
@@ -188,7 +227,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
     /** Wrapped text only knows its height once it has a width. */
     private fun height(card: JPanel, width: Int): Int {
         val inner = width - card.insets.left - card.insets.right
-        card.components.filter { it is JTextArea || (it as? JPanel)?.layout is WrapLayout }
+        card.components.filter { it is JTextComponent || (it as? JPanel)?.layout is WrapLayout }
             .forEach { it.setSize(inner, Short.MAX_VALUE.toInt()) }
         return card.preferredSize.height
     }
@@ -266,7 +305,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
                 }
                 if (focused && editing == comment.id) card.addEditor(thread, comment, people)
                 else {
-                    card.add(text(showMentions(comment.content, people)))
+                    markdownViews(showMentions(comment.content, people)).forEach(card::add)
                     val suggested = suggestionIn(comment.content)
                     val anchor = thread.anchor
                     if (suggested != null && anchor != null && anchor.rightSide && !thread.isResolved) {
@@ -309,6 +348,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
             val url = WebLinks.current().discussion(review.pr.repo, review.pr.id, thread.id)
             card.add(links(
                 "@ Mention" to { mention(reply, people) },
+                "Insert code" to { insertCode(reply) },
                 "Won't fix" to { submit("wontFix") },
                 "Close" to { submit("closed") },
                 "Open in TFS" to { BrowserUtil.browse(url) },
@@ -347,7 +387,7 @@ class ReviewPane(private val project: Project, private val review: Review, priva
     private fun pendingCard(pending: Draft): JPanel {
         val card = card(Palette.blue)
         card.add(title("Not published yet", lines(pending.anchor)))
-        card.add(text(pending.text))
+        markdownViews(showMentions(pending.text, review.people())).forEach(card::add)
         card.add(links(
             "Publish now" to { review.publish(listOf(pending)) },
             "Edit" to {
@@ -387,14 +427,10 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         val send = JButton("Comment now")
         later.toolTipText = "Keep it here and publish all your comments at once"
         send.isEnabled = !sending
-        fun discard() {
-            draft = null
-            draftText = newDocument()
-        }
         later.addActionListener {
             val text = storeMentions(body.text.trim(), review.people())
             if (text.isEmpty() || sending) return@addActionListener
-            discard()
+            endDraft()
             review.addDraft(change, anchor, text)
         }
         fun submit() {
@@ -403,30 +439,47 @@ class ReviewPane(private val project: Project, private val review: Review, priva
             sending = true
             send.isEnabled = false
             // The text stays in the card until the server accepted it.
-            review.update("Posting comment", done = { sending = false; discard() }, failed = { sending = false; render() }) {
+            review.update("Posting comment", done = { sending = false; endDraft() }, failed = { sending = false; render() }) {
                 createThread(review.pr, text, review.iteration, change, anchor)
             }
         }
         send.addActionListener { submit() }
         DumbAwareAction.create { submit() }.registerCustomShortcutSet(CommonShortcuts.getCtrlEnter(), body)
-        DumbAwareAction.create { discard(); render() }.registerCustomShortcutSet(CommonShortcuts.ESCAPE, body)
+        DumbAwareAction.create { endDraft(); render() }.registerCustomShortcutSet(CommonShortcuts.ESCAPE, body)
         card.add(body)
         card.add(buttons(later, send))
-        val extra = mutableListOf<Pair<String, () -> Unit>>("@ Mention" to { mention(body, review.people()) })
+        val extra = mutableListOf<Pair<String, () -> Unit>>(
+            "@ Mention" to { mention(body, review.people()) },
+            "Insert code" to { insertCode(body) })
         if (anchor.rightSide) extra += "Suggest a change" to { suggest(body, anchor) }
-        extra += "Cancel" to { discard(); render() }
+        extra += "Cancel" to { endDraft(); render() }
         card.add(links(*extra.toTypedArray()))
         return card
     }
 
     /** Puts the commented lines in the comment, ready to be rewritten. */
     private fun suggest(body: JBTextArea, anchor: Anchor) {
-        val document = editors.getOrNull(1)?.document ?: return
-        val first = (anchor.startLine - 1).coerceIn(0, (document.lineCount - 1).coerceAtLeast(0))
-        val last = (anchor.endLine - 1).coerceIn(first, (document.lineCount - 1).coerceAtLeast(0))
-        val code = document.charsSequence.substring(document.getLineStartOffset(first), document.getLineEndOffset(last))
+        val code = codeAt(anchor) ?: return
         body.append((if (body.text.isEmpty()) "" else "\n") + suggestionBlock(code))
         body.requestFocusInWindow()
+    }
+
+    /** The whole lines of [anchor], as shown in the diff. */
+    fun codeAt(anchor: Anchor): String? {
+        val document = editors.getOrNull(if (anchor.rightSide) 1 else 0)?.document ?: return null
+        val first = (anchor.startLine - 1).coerceIn(0, (document.lineCount - 1).coerceAtLeast(0))
+        val last = (anchor.endLine - 1).coerceIn(first, (document.lineCount - 1).coerceAtLeast(0))
+        return document.charsSequence.substring(document.getLineStartOffset(first), document.getLineEndOffset(last))
+    }
+
+    /** Fences the selected text of the field, or opens an empty code block at the caret. */
+    private fun insertCode(field: JBTextArea) {
+        val selected = field.selectedText.orEmpty()
+        val start = field.selectionStart
+        val before = if (start == 0 || field.text[start - 1] == '\n') "" else "\n"
+        field.replaceSelection(before + codeBlock(selected) + "\n")
+        if (selected.isEmpty()) field.caretPosition = start + before.length + 4
+        field.requestFocusInWindow()
     }
 
     private fun card(edge: Color) = JPanel().apply {
@@ -441,15 +494,6 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         add(JBLabel(author).apply { font = font.deriveFont(Font.BOLD); minimumSize = Dimension(0, 0) }, BorderLayout.CENTER)
         add(JBLabel(where).apply { foreground = UIUtil.getContextHelpForeground() }, BorderLayout.EAST)
         maximumSize = Dimension(Int.MAX_VALUE, preferredSize.height)
-    }
-
-    private fun text(content: String) = JBTextArea(content).apply {
-        isEditable = false
-        isOpaque = false
-        lineWrap = true
-        wrapStyleWord = true
-        alignmentX = Component.LEFT_ALIGNMENT
-        border = JBUI.Borders.emptyTop(2)
     }
 
     private fun field(document: Document, rows: Int) = JBTextArea(document).apply {

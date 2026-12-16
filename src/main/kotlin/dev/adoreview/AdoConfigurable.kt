@@ -48,6 +48,10 @@ class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
             label("minutes (0 turns automatic refresh and notifications off)")
         }
         row {
+            checkBox("Hide the comments column again after adding a comment, if it was hidden")
+                .bindSelected(s.state::recloseComments)
+        }
+        row {
             val btn = JButton("Test connection")
             btn.addActionListener {
                 val url = urlField.text
