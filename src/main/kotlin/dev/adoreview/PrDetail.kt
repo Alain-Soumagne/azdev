@@ -5,6 +5,7 @@ import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.*
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
@@ -23,6 +24,8 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import javax.swing.*
 
+private const val PIPELINES = 3
+
 /** The right side of the tool window: one pull request. */
 class PrDetail(private val project: Project, private val refreshInbox: () -> Unit) : JPanel(CardLayout()) {
     private val empty = JBPanelWithEmptyText().withEmptyText("Select a pull request")
@@ -36,14 +39,13 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     private val title = JBLabel().apply { font = JBUI.Fonts.label(15f).asBold(); minimumSize = Dimension(0, 0) }
     private val meta = JPanel().apply { layout = BoxLayout(this, BoxLayout.X_AXIS); isOpaque = false }
     private val people = Reviewers()
-    private val approve = JButton("Approve")
-    private var myVote = 0
     private val vote = JButton("Vote", AllIcons.General.ArrowDown)
     private val checkout = JButton("Checkout", AllIcons.Actions.CheckOut)
-    private val web = JButton("Open in TFS", AllIcons.General.Web)
     private val finish = JButton("Complete", AllIcons.General.ArrowDown)
     private val addPeople = ActionLink("Reviewers") {}
     private var blockers: List<String> = emptyList()
+    private val readyChip = Chip()
+    private val builds = Column()
 
     private val draftLabel = JBLabel()
     private val draftBar = JPanel(BorderLayout()).apply {
@@ -74,14 +76,12 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         add(content(), "content")
         setUpFiles()
         setUpThreads()
-        approve.addActionListener { castVote(if (myVote == 0) 10 else 0) }
         vote.addActionListener {
             popup(vote, 0, vote.height, *listOf(10, 5, -5, -10, 0).map { v ->
                 action(if (v == 0) "Reset vote" else voteLabel(v)) { castVote(v) }
             }.toTypedArray())
         }
         checkout.addActionListener { pr?.let { checkoutBranch(project, it.repo, it.sourceBranch) } }
-        web.addActionListener { pr?.let { BrowserUtil.browse(WebLinks.current().pullRequest(it.repo, it.id)) } }
         finish.addActionListener {
             val r = review ?: return@addActionListener
             popup(finish, 0, finish.height, *finishActions(project, r, blockers) { closed ->
@@ -110,7 +110,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             add(title, BorderLayout.NORTH)
             add(meta, BorderLayout.CENTER)
             add(JPanel(BorderLayout()).apply {
-                add(row(approve, vote, finish, checkout, web, more, gap = 4), BorderLayout.WEST)
+                add(row(vote, finish, checkout, more, gap = 4), BorderLayout.WEST)
                 add(row(people, addPeople), BorderLayout.EAST)
             }, BorderLayout.SOUTH)
         }
@@ -139,6 +139,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                     border = JBUI.Borders.empty()
                     horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
                 })
+                addTab("Pipelines", JBScrollPane(builds).apply { border = JBUI.Borders.empty() })
             }, BorderLayout.CENTER)
         }
     }
@@ -179,6 +180,9 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             fileModel.removeAll()
             threadModel.removeAll()
             overview.clear()
+            builds.clear()
+            tabs.setTitleAt(PIPELINES, "Pipelines")
+            readyChip.isVisible = false
             draftBar.isVisible = false
             progress.text = "Loading..."
             sinceBox.isVisible = false
@@ -218,6 +222,8 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             Chip(p.targetBranch, Palette.purple) { BrowserUtil.browse(links.branch(p.repo, p.targetBranch)) }
                 .apply { toolTipText = "Open the branch in TFS" },
         )
+        parts += readyChip
+        if (p.status != "active") parts += Chip(p.status.replaceFirstChar(Char::uppercase), Palette.grey)
         if (p.isDraft) parts += Chip("Draft", Palette.grey)
         if (p.hasConflicts) parts += Chip("Merge conflicts", Palette.red)
         if (p.autoCompleteBy.isNotEmpty()) parts += Chip("Auto-complete", Palette.green)
@@ -225,25 +231,43 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         meta.revalidate()
         meta.repaint()
         people.show(p.reviewers)
+        showActions(p)
         showMyVote(p.reviewers.firstOrNull { it.id == Inbox.get(project).me.id }?.vote ?: 0)
     }
 
-    /** The main button tells what I voted, and takes that vote back. */
+    /** The vote button also shows what I voted. */
     private fun showMyVote(value: Int) {
-        myVote = value
         val voted = value != 0
-        approve.text = if (voted) "${voteLabel(value)} · Undo" else "Approve"
-        approve.icon = when {
-            !voted -> null
+        vote.text = if (voted) voteLabel(value) else "Vote"
+        vote.icon = when {
+            !voted -> AllIcons.General.ArrowDown
             value > 0 -> AllIcons.General.InspectionsOK
             value == -5 -> AllIcons.General.Warning
             else -> AllIcons.General.Error
         }
-        approve.toolTipText = if (voted) "Your vote: ${voteLabel(value)}. Click to remove it." else "Approve this pull request"
-        approve.putClientProperty("JButton.backgroundColor", if (voted) Palette.tint(Palette.vote(value)) else null)
-        approve.putClientProperty("JButton.borderColor", if (voted) Palette.vote(value) else null)
-        approve.revalidate()
-        approve.repaint()
+        vote.toolTipText = if (voted) "Your vote: ${voteLabel(value)}. Click to change it." else "Vote on this pull request"
+        vote.putClientProperty("JButton.backgroundColor", if (voted) Palette.tint(Palette.vote(value)) else null)
+        vote.putClientProperty("JButton.borderColor", if (voted) Palette.vote(value) else null)
+        vote.revalidate()
+        vote.repaint()
+    }
+
+    /** A closed pull request has nothing left to vote on or complete. */
+    private fun showActions(p: PullRequest) {
+        val active = p.status == "active"
+        vote.isVisible = active
+        finish.isVisible = active
+        addPeople.isVisible = active
+    }
+
+    private fun showReadiness(p: PullRequest, known: Boolean) {
+        readyChip.isVisible = known && p.status == "active"
+        readyChip.text = if (blockers.isEmpty()) "\u2713 Ready to merge" else "Not ready \u00b7 ${blockers.size}"
+        readyChip.color = if (blockers.isEmpty()) Palette.green else Palette.amber
+        readyChip.toolTipText = if (blockers.isEmpty()) "Every required TFS condition is met"
+        else blockers.joinToString("<br>", "<html>", "</html>") { StringUtil.escapeXmlEntities(it) }
+        readyChip.parent?.revalidate()
+        readyChip.repaint()
     }
 
     private fun showReview(r: Review) {
@@ -263,7 +287,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         threadModel.replaceAll(shown)
         tabs.setTitleAt(0, "Files  ${r.changes.size}")
         val open = r.threads.count { !it.isResolved }
-        tabs.setTitleAt(1, if (open > 0) "Discussions  $open open" else "Discussions")
+        tabs.setTitleAt(1, if (r.threads.isEmpty()) "Discussions" else "Discussions  $open/${r.threads.size}")
     }
 
     private fun setUpFiles() {
@@ -398,19 +422,8 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         })
     }
 
-    /** Description, linked work items and builds, each with its page in TFS. */
-    private inner class Overview : JPanel(), Scrollable {
-        init {
-            layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            border = JBUI.Borders.empty(8, 10)
-        }
-
-        fun clear() {
-            removeAll()
-            revalidate()
-            repaint()
-        }
-
+    /** Description and linked work items; the builds go to their own tab. */
+    private inner class Overview : Column() {
         fun load(r: Review) {
             clear()
             val description = r.pr.description.ifBlank { "No description." }
@@ -420,10 +433,11 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             }
             blockers = readiness(r.pr, emptyList()).filter { it.ok != true && it.blocking }.map { it.label }
             val merge = section("Merge readiness")
-            val builds = section("Builds")
+            builds.clear()
+            val buildList = builds.section("Pipelines")
             val items = section("Work items")
             val links = WebLinks.current()
-            background(project, "Loading builds and work items", {
+            background(project, "Loading pipelines and work items", {
                 val api = AdoApi.current()
                 val found = runCatching {
                     (api.builds(r.pr.repo, r.pr.repoId, "refs/pull/${r.pr.id}/merge", 10) +
@@ -446,10 +460,12 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                         border = JBUI.Borders.empty(2, 0)
                     }
                 }
+                showReadiness(r.pr, policies.isSuccess)
                 policies.onFailure { merge.add(JBLabel("Policies not available: ${it.message}").apply { foreground = Palette.red }) }
                 merge.revalidate()
-                fill(builds, found, "No build for this pull request") { build ->
-                    line(Chip(build.state, buildColor(build.state)), "${build.pipeline}  ${build.number} · ${ago(build.time)}") {
+                tabs.setTitleAt(PIPELINES, found.getOrNull()?.takeIf { it.isNotEmpty() }?.let { "Pipelines  ${it.size}" } ?: "Pipelines")
+                builds.fill(buildList, found, "No pipeline ran for this pull request") { build ->
+                    builds.line(Chip(build.state, buildColor(build.state)), "${build.pipeline}  ${build.number} · ${ago(build.time)}") {
                         links.build(r.pr.repo, build.id)
                     }
                 }
@@ -460,8 +476,22 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                 }
             }
         }
+    }
 
-        private fun section(name: String): JPanel {
+    /** A scrollable column of titled lists. */
+    private open class Column : JPanel(), Scrollable {
+        init {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = JBUI.Borders.empty(8, 10)
+        }
+
+        fun clear() {
+            removeAll()
+            revalidate()
+            repaint()
+        }
+
+        fun section(name: String): JPanel {
             add(Box.createVerticalStrut(JBUI.scale(10)))
             add(JBLabel(name.uppercase()).apply {
                 font = JBUI.Fonts.smallFont().asBold()
@@ -472,11 +502,11 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)
                 alignmentX = LEFT_ALIGNMENT
                 add(JBLabel("Loading..."))
-                this@Overview.add(this)
+                this@Column.add(this)
             }
         }
 
-        private fun <T> fill(panel: JPanel, result: Result<List<T>>, none: String, line: (T) -> JComponent) {
+        fun <T> fill(panel: JPanel, result: Result<List<T>>, none: String, line: (T) -> JComponent) {
             panel.removeAll()
             result.onSuccess { list ->
                 if (list.isEmpty()) panel.add(JBLabel(none).apply { foreground = UIUtil.getContextHelpForeground() })
@@ -486,7 +516,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             panel.repaint()
         }
 
-        private fun line(chip: Chip, text: String, url: () -> String) =
+        fun line(chip: Chip, text: String, url: () -> String) =
             row(chip, ActionLink(text) { BrowserUtil.browse(url()) }).apply {
                 alignmentX = LEFT_ALIGNMENT
                 border = JBUI.Borders.empty(2, 0)

@@ -16,7 +16,8 @@ import git4idea.repo.GitRepository
 import java.util.concurrent.TimeUnit
 
 enum class Section(val title: String) {
-    TO_REVIEW("Needs your review"), MINE("Yours"), OTHER("Others"), DRAFT("Drafts")
+    TO_REVIEW("Needs your review"), MINE("Yours"), OTHER("Others"), DRAFT("Drafts"),
+    COMPLETED("Recently completed"), ABANDONED("Recently abandoned")
 }
 
 data class InboxItem(
@@ -27,6 +28,7 @@ data class InboxItem(
     /** The author pushed again after your review. */
     val updated: Boolean,
     val threads: List<CommentThread> = emptyList(),
+    val ready: Boolean = false,
 )
 
 /** Where a pull request belongs for the user [me]. */
@@ -138,7 +140,11 @@ class Inbox(private val project: Project) : Disposable {
             val updated = seen.isNotEmpty() && pr.sourceCommit.isNotEmpty() && seen != pr.sourceCommit
             // One request per pull request: keep it to the most recent ones.
             val threads = if (index < 60) runCatching { api.threads(pr) }.getOrNull() else null
-            InboxItem(pr, sectionOf(pr, who.id, updated), threads?.count { !it.isResolved } ?: -1, updated, threads.orEmpty())
+            // Ready to merge: every required TFS condition is met.
+            val ready = !pr.isDraft && index < 60 && runCatching {
+                readiness(pr, api.policyChecks(pr)).none { it.blocking && it.ok != true }
+            }.getOrDefault(false)
+            InboxItem(pr, sectionOf(pr, who.id, updated), threads?.count { !it.isResolved } ?: -1, updated, threads.orEmpty(), ready)
         }
         if (errors.isEmpty()) store.purge(found.keys, prs)
         return Loaded(found, who, items, errors)

@@ -47,14 +47,15 @@ class PrToolWindowFactory : ToolWindowFactory, DumbAware {
 
 private const val TALLER = "adoreview.toolWindow.taller"
 
-private enum class Filter(val label: String) {
-    ALL("All"), TO_REVIEW("To review"), MINE("Mine"), DRAFTS("Drafts");
+private enum class Filter(val label: String, val closedStatus: String? = null) {
+    ALL("All"), TO_REVIEW("To review"), MINE("Mine"), DRAFTS("Drafts"), COMPLETED("Completed", "completed"), ABANDONED("Abandoned", "abandoned");
 
     fun accepts(item: InboxItem, me: String) = when (this) {
         ALL -> true
         TO_REVIEW -> item.section == Section.TO_REVIEW
         MINE -> item.pr.authorId == me
         DRAFTS -> item.pr.isDraft
+            COMPLETED, ABANDONED -> true
     }
 }
 
@@ -63,7 +64,10 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
     private val model = CollectionListModel<InboxItem>()
     private val list = prList(model) { inbox.repositories.size > 1 }
     private val search = SearchTextField(false)
-    private val detail = PrDetail(project) { inbox.refresh() }
+    private val detail = PrDetail(project) { closed.clear(); inbox.refresh() }
+    /** Completed and abandoned pull requests, loaded when their filter is first chosen. */
+    private val closed = mutableMapOf<Filter, List<InboxItem>>()
+    private val loadingClosed = mutableSetOf<Filter>()
     private var filter = Filter.ALL
     private val chips = Filter.values().associateWith { f -> Chip(f.label, Palette.blue) { filter = f; refreshList() } }
     private var selectedKey: Pair<RepoRef, Int>? = null
@@ -79,9 +83,9 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
 
         val actions = toolbar(this,
             action("Branch Graph", AllIcons.Vcs.Branch) { openGraph(project) },
-            tfsMenu { list.selectedValue?.pr?.repo ?: inbox.repositories.keys.firstOrNull() },
+            tfsMenu({ list.selectedValue?.pr }) { list.selectedValue?.pr?.repo ?: inbox.repositories.keys.firstOrNull() },
             action("Create Pull Request", AllIcons.General.Add) { createPullRequest(project, list.selectedValue?.pr?.repo) },
-            action("Refresh", AllIcons.Actions.Refresh) { inbox.refresh(); detail.reload() },
+            action("Refresh", AllIcons.Actions.Refresh) { closed.clear(); inbox.refresh(); detail.reload() },
             action("Settings", AllIcons.General.Settings) {
                 ShowSettingsUtil.getInstance().showSettingsDialog(project, AdoConfigurable::class.java)
                 inbox.refresh()
@@ -119,6 +123,21 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
         refreshList()
     }
 
+    private fun loadClosed(f: Filter, status: String) {
+        val repositories = inbox.repositories.keys.toList()
+        if (repositories.isEmpty() || !loadingClosed.add(f)) return
+        fun done(items: List<InboxItem>) {
+            loadingClosed -= f
+            closed[f] = items
+            refreshList()
+        }
+        val section = if (f == Filter.COMPLETED) Section.COMPLETED else Section.ABANDONED
+        background(project, "Loading $status pull requests", {
+            val api = AdoApi.current()
+            repositories.flatMap { api.closedPullRequests(it, status) }.sortedByDescending { it.id }
+        }, failed = { done(emptyList()) }) { prs -> done(prs.map { InboxItem(it, section, -1, false, emptyList()) }) }
+    }
+
     private fun listActions(): Array<AnAction> {
         fun selected() = list.selectedValue?.pr
         return arrayOf(
@@ -133,9 +152,12 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
     }
 
     private fun refreshList() {
-        val all = inbox.items
+        val status = filter.closedStatus
+        if (status != null && filter !in closed) loadClosed(filter, status)
+        val all = if (status == null) inbox.items else closed[filter].orEmpty()
         chips.forEach { (f, chip) ->
-            chip.text = "${f.label}  ${all.count { f.accepts(it, inbox.me.id) }}"
+            chip.text = if (f.closedStatus == null) "${f.label}  ${inbox.items.count { f.accepts(it, inbox.me.id) }}"
+            else closed[f]?.let { "${f.label}  ${it.size}" } ?: f.label
             chip.selected = f == filter
         }
         val words = search.text.trim().lowercase()
@@ -149,6 +171,8 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
         if (index >= 0) list.selectedIndex = index else list.clearSelection()
         filtering = false
         list.emptyText.text = when {
+            status != null && filter !in closed -> "Loading..."
+            status != null && all.isEmpty() -> "No $status pull request"
             inbox.loading && all.isEmpty() -> "Loading..."
             inbox.problem != null && all.isEmpty() -> "Loading failed: ${inbox.problem}"
             inbox.repositories.isEmpty() -> "No Azure DevOps remote (.../_git/...) found. If the project just opened, press Refresh."

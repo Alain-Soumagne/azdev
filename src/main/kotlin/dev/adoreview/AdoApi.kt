@@ -19,7 +19,7 @@ data class PullRequest(
     val source: String, val target: String, val isDraft: Boolean, val reviewers: List<Reviewer>,
     val authorId: String = "", val repoId: String = "", val created: String = "",
     val mergeStatus: String = "", val sourceCommit: String = "",
-    val projectId: String = "", val autoCompleteBy: String = "",
+    val projectId: String = "", val autoCompleteBy: String = "", val status: String = "active",
 ) {
     val hasConflicts get() = mergeStatus == "conflicts"
     val sourceBranch get() = source.removePrefix("refs/heads/")
@@ -88,6 +88,10 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
         return all.distinctBy { it.id }
     }
 
+    /** The latest completed or abandoned pull requests. */
+    fun closedPullRequests(repo: RepoRef, status: String): List<PullRequest> =
+        call("GET", "${git(repo)}/pullrequests?searchCriteria.status=$status&\$top=50").objects("value").map { toPr(repo, it) }
+
     private fun toPr(repo: RepoRef, o: JsonObject) = PullRequest(
         repo, o.int("pullRequestId"), o.str("title"), o.str("description"), o.obj("createdBy")?.str("displayName").orEmpty(),
         o.str("sourceRefName"), o.str("targetRefName"), o.get("isDraft")?.asBoolean == true,
@@ -97,6 +101,7 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
         o.obj("createdBy")?.str("id").orEmpty(), o.obj("repository")?.str("id").orEmpty(), o.str("creationDate"),
         o.str("mergeStatus"), o.obj("lastMergeSourceCommit")?.str("commitId").orEmpty(),
         o.obj("repository")?.obj("project")?.str("id").orEmpty(), o.obj("autoCompleteSetBy")?.str("id").orEmpty().takeUnless { it.startsWith("00000000-") }.orEmpty(),
+        o.str("status").ifEmpty { "active" },
     )
 
     /** The signed-in user, asked once. */

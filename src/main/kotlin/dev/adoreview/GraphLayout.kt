@@ -80,6 +80,18 @@ fun parseLog(output: String): List<Commit> = output.split('\u001e').mapNotNull {
 /** A second line per ref gives the commit an annotated tag names, marked with ^{}; it is empty for the others. */
 const val REF_FORMAT = "%(objectname) %(refname)%0a%(*objectname) %(refname)^{}"
 
+private val MAIN_BRANCHES = listOf("master", "main", "develop")
+
+/** Rank of a ref in the list: the main branches, local or remote, come before everything else. */
+private fun pinned(ref: Ref): Int {
+    val branch = when (ref.kind) {
+        RefKind.LOCAL -> ref.name
+        RefKind.REMOTE -> ref.name.substringAfter('/')
+        else -> return MAIN_BRANCHES.size
+    }
+    return MAIN_BRANCHES.indexOf(branch).takeIf { it >= 0 } ?: MAIN_BRANCHES.size
+}
+
 /** Branches and tags from `git for-each-ref --format=REF_FORMAT`, each with the commit it points to. */
 fun parseRefs(output: String): List<Pair<Ref, String>> {
     val found = linkedMapOf<Ref, String>()
@@ -97,5 +109,6 @@ fun parseRefs(output: String): List<Pair<Ref, String>> {
         found[ref] = hash
     }
     val order = listOf(RefKind.LOCAL, RefKind.REMOTE, RefKind.TAG)
-    return found.toList().sortedWith(compareBy<Pair<Ref, String>> { order.indexOf(it.first.kind) }.thenBy { it.first.name.lowercase() })
+    return found.toList().sortedWith(compareBy<Pair<Ref, String>> { pinned(it.first) }
+        .thenBy { order.indexOf(it.first.kind) }.thenBy { it.first.name.lowercase() })
 }

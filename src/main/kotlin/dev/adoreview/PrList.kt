@@ -66,6 +66,7 @@ class PrCard(private val showRepo: () -> Boolean) : JComponent(), ListCellRender
             paintChip(g, text, color, chips, line2)
             chips -= JBUI.scale(4)
         }
+        if (item.ready) chip("\u2713 ready", Palette.green)
         if (item.openThreads > 0) chip("${item.openThreads} open", Palette.amber)
         if (pr.hasConflicts) chip("conflicts", Palette.red)
         if (item.updated) chip("updated", Palette.blue)

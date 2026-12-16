@@ -1,5 +1,9 @@
 package dev.adoreview
 
+import javax.swing.event.PopupMenuListener
+import javax.swing.event.PopupMenuEvent
+import com.intellij.ui.components.ActionLink
+import com.intellij.ide.IdeEventQueue
 import com.intellij.util.IconUtil
 import com.intellij.openapi.util.IconLoader
 import javax.swing.Icon
@@ -194,9 +198,28 @@ fun toolbar(target: JComponent, vararg actions: AnAction): JComponent {
 }
 
 fun popup(component: Component, x: Int, y: Int, vararg actions: AnAction) {
-    ActionManager.getInstance().createActionPopupMenu("AdoReview", DefaultActionGroup(*actions))
-        .component.show(component, x, y)
+    // A click on the button that opened the menu has just closed it: leave it closed.
+    val owner = component as? JButton ?: component as? ActionLink
+    if (owner?.getClientProperty(CLOSED_BY_OWNER) == true) {
+        owner.putClientProperty(CLOSED_BY_OWNER, null)
+        return
+    }
+    val menu = ActionManager.getInstance().createActionPopupMenu("AdoReview", DefaultActionGroup(*actions)).component
+    if (owner != null) menu.addPopupMenuListener(object : PopupMenuListener {
+        override fun popupMenuWillBecomeVisible(e: PopupMenuEvent) {}
+        override fun popupMenuCanceled(e: PopupMenuEvent) {}
+        override fun popupMenuWillBecomeInvisible(e: PopupMenuEvent) {
+            val click = IdeEventQueue.getInstance().trueCurrentEvent as? MouseEvent ?: return
+            if (click.id != MouseEvent.MOUSE_PRESSED || !owner.isShowing) return
+            val point = click.locationOnScreen
+            SwingUtilities.convertPointFromScreen(point, owner)
+            if (owner.contains(point)) owner.putClientProperty(CLOSED_BY_OWNER, true)
+        }
+    })
+    menu.show(component, x, y)
 }
+
+private const val CLOSED_BY_OWNER = "adoreview.menu.closedByOwner"
 
 fun copy(text: String) = CopyPasteManager.getInstance().setContents(StringSelection(text))
 
@@ -207,11 +230,14 @@ fun webActions(label: String = "", url: () -> String?): Array<AnAction> = arrayO
 )
 
 /** Every page of a repository and its project. */
-fun tfsMenu(repo: () -> RepoRef?): AnAction {
+fun tfsMenu(pullRequest: () -> PullRequest? = { null }, repo: () -> RepoRef?): AnAction {
     val group = DefaultActionGroup("Open in TFS", true)
     group.templatePresentation.icon = com.intellij.icons.AllIcons.General.Web
     fun page(text: String, url: WebLinks.(RepoRef) -> String) =
         group.add(action(text) { repo()?.let { BrowserUtil.browse(WebLinks.current().url(it)) } })
+    group.add(action("This pull request", enabled = { pullRequest() != null }) {
+        pullRequest()?.let { BrowserUtil.browse(WebLinks.current().pullRequest(it.repo, it.id)) }
+    })
     page("Pull requests") { pullRequests(it) }
     page("Repository files") { repository(it) }
     page("Branches") { branches(it) }

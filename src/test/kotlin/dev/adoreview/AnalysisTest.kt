@@ -56,6 +56,15 @@ class AnalysisTest {
     }
 
     @Test
+    fun putsMainBranchesFirst() {
+        val refs = parseRefs(listOf(
+            "a refs/heads/alpha", "b refs/heads/develop", "c refs/heads/main", "d refs/remotes/origin/main",
+            "e refs/heads/master", "f refs/tags/main",
+        ).joinToString("\n"))
+        assertEquals(listOf("master", "main", "origin/main", "develop", "alpha", "main"), refs.map { it.first.name })
+    }
+
+    @Test
     fun forgetsOnlyOldPullRequestsWithoutDrafts() {
         val day = 24L * 3600 * 1000
         val now = 1000 * day
