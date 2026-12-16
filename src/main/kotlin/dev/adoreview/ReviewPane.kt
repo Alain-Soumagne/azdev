@@ -267,6 +267,11 @@ class ReviewPane(private val project: Project, private val review: Review, priva
                 if (focused && editing == comment.id) card.addEditor(thread, comment, people)
                 else {
                     card.add(text(showMentions(comment.content, people)))
+                    val suggested = suggestionIn(comment.content)
+                    val anchor = thread.anchor
+                    if (suggested != null && anchor != null && anchor.rightSide && !thread.isResolved) {
+                        card.add(links("Apply suggestion" to { applyToLocal(project, review, change, anchor, suggested) }))
+                    }
                     if (focused && comment.authorId == review.me.id) card.add(links(
                         "Edit" to {
                             editing = comment.id
@@ -407,8 +412,21 @@ class ReviewPane(private val project: Project, private val review: Review, priva
         DumbAwareAction.create { discard(); render() }.registerCustomShortcutSet(CommonShortcuts.ESCAPE, body)
         card.add(body)
         card.add(buttons(later, send))
-        card.add(links("@ Mention" to { mention(body, review.people()) }, "Cancel" to { discard(); render() }))
+        val extra = mutableListOf<Pair<String, () -> Unit>>("@ Mention" to { mention(body, review.people()) })
+        if (anchor.rightSide) extra += "Suggest a change" to { suggest(body, anchor) }
+        extra += "Cancel" to { discard(); render() }
+        card.add(links(*extra.toTypedArray()))
         return card
+    }
+
+    /** Puts the commented lines in the comment, ready to be rewritten. */
+    private fun suggest(body: JBTextArea, anchor: Anchor) {
+        val document = editors.getOrNull(1)?.document ?: return
+        val first = (anchor.startLine - 1).coerceIn(0, (document.lineCount - 1).coerceAtLeast(0))
+        val last = (anchor.endLine - 1).coerceIn(first, (document.lineCount - 1).coerceAtLeast(0))
+        val code = document.charsSequence.substring(document.getLineStartOffset(first), document.getLineEndOffset(last))
+        body.append((if (body.text.isEmpty()) "" else "\n") + suggestionBlock(code))
+        body.requestFocusInWindow()
     }
 
     private fun card(edge: Color) = JPanel().apply {

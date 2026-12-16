@@ -43,7 +43,9 @@ class RawHttp(private val uri: URI) : AutoCloseable {
         sb.append("Accept: application/json\r\n")
         sb.append("User-Agent: ado-review-plugin\r\n")
         sb.append("Connection: keep-alive\r\n")
-        if (bytes != null) sb.append("Content-Type: application/json; charset=utf-8\r\n")
+        // Work item updates are the one write that is a JSON Patch document.
+        val type = if (method == "PATCH" && "/_apis/wit/workitems/" in path) "application/json-patch+json" else "application/json"
+        if (bytes != null) sb.append("Content-Type: $type; charset=utf-8\r\n")
         if (bytes != null || method != "GET") sb.append("Content-Length: ${bytes?.size ?: 0}\r\n")
         if (authorization != null) sb.append("Authorization: $authorization\r\n")
         sb.append("\r\n")

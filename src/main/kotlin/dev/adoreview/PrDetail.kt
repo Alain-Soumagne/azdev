@@ -39,6 +39,9 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     private val vote = JButton("Vote", AllIcons.General.ArrowDown).apply { horizontalTextPosition = SwingConstants.LEFT }
     private val checkout = JButton("Checkout", AllIcons.Actions.CheckOut)
     private val web = JButton("Open in TFS", AllIcons.General.Web)
+    private val finish = JButton("Complete", AllIcons.General.ArrowDown).apply { horizontalTextPosition = SwingConstants.LEFT }
+    private val addPeople = ActionLink("Reviewers") {}
+    private var blockers: List<String> = emptyList()
 
     private val draftLabel = JBLabel()
     private val draftBar = JPanel(BorderLayout()).apply {
@@ -77,6 +80,17 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         }
         checkout.addActionListener { pr?.let { checkoutBranch(project, it.repo, it.sourceBranch) } }
         web.addActionListener { pr?.let { BrowserUtil.browse(WebLinks.current().pullRequest(it.repo, it.id)) } }
+        finish.addActionListener {
+            val r = review ?: return@addActionListener
+            popup(finish, 0, finish.height, *finishActions(project, r, blockers) { closed ->
+                if (closed) close()
+                refreshInbox()
+            })
+        }
+        addPeople.addActionListener {
+            val p = review?.pr ?: return@addActionListener
+            popup(addPeople, 0, addPeople.height, *reviewerActions(project, p) { refreshInbox() })
+        }
         sinceBox.addActionListener { sinceMyReview = sinceBox.isSelected; reload() }
         openOnly.addActionListener { review?.let(::showThreads) }
     }
@@ -94,8 +108,8 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             add(title, BorderLayout.NORTH)
             add(meta, BorderLayout.CENTER)
             add(JPanel(BorderLayout()).apply {
-                add(row(approve, vote, checkout, web, more, gap = 4), BorderLayout.WEST)
-                add(people, BorderLayout.EAST)
+                add(row(approve, vote, finish, checkout, web, more, gap = 4), BorderLayout.WEST)
+                add(row(people, addPeople), BorderLayout.EAST)
             }, BorderLayout.SOUTH)
         }
         return JPanel(BorderLayout()).apply {
@@ -144,6 +158,14 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         reload()
     }
 
+    private fun close() {
+        requested++
+        stopListening?.invoke()
+        review = null
+        pr = null
+        (layout as CardLayout).show(this, "empty")
+    }
+
     fun reload() {
         val selected = pr ?: return
         val request = ++requested
@@ -190,6 +212,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         )
         if (p.isDraft) parts += Chip("Draft", Palette.grey)
         if (p.hasConflicts) parts += Chip("Merge conflicts", Palette.red)
+        if (p.autoCompleteBy.isNotEmpty()) parts += Chip("Auto-complete", Palette.green)
         meta.add(row(*parts.toTypedArray()))
         meta.revalidate()
         meta.repaint()
@@ -368,6 +391,8 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                 wrapStyleWord = true
                 alignmentX = LEFT_ALIGNMENT
             })
+            blockers = readiness(r.pr, emptyList()).filter { it.ok != true && it.blocking }.map { it.label }
+            val merge = section("Merge readiness")
             val builds = section("Builds")
             val items = section("Work items")
             val links = WebLinks.current()
@@ -377,9 +402,25 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                     (api.builds(r.pr.repo, r.pr.repoId, "refs/pull/${r.pr.id}/merge", 10) +
                             api.builds(r.pr.repo, r.pr.repoId, r.pr.source, 10)).distinctBy { it.id }
                 }
-                found to runCatching { api.workItems(r.pr) }
-            }) { (found, work) ->
+                Triple(found, runCatching { api.workItems(r.pr) }, runCatching { api.policyChecks(r.pr) })
+            }) { (found, work, policies) ->
                 if (review !== r) return@background
+                val checks = readiness(r.pr, policies.getOrDefault(emptyList()))
+                blockers = checks.filter { it.ok != true && it.blocking }.map { it.label }
+                fill(merge, Result.success(checks), "") { check ->
+                    val (word, color) = when (check.ok) {
+                        true -> "OK" to Palette.green
+                        false -> "Blocked" to Palette.red
+                        null -> "Pending" to Palette.amber
+                    }
+                    row(Chip(word, if (check.blocking || check.ok == true) color else Palette.grey),
+                        JBLabel(check.label + if (check.blocking) "" else " (optional)")).apply {
+                        alignmentX = LEFT_ALIGNMENT
+                        border = JBUI.Borders.empty(2, 0)
+                    }
+                }
+                policies.onFailure { merge.add(JBLabel("Policies not available: ${it.message}").apply { foreground = Palette.red }) }
+                merge.revalidate()
                 fill(builds, found, "No build for this pull request") { build ->
                     line(Chip(build.state, buildColor(build.state)), "${build.pipeline}  ${build.number} · ${ago(build.time)}") {
                         links.build(r.pr.repo, build.id)

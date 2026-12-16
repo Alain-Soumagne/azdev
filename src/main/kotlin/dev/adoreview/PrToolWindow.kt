@@ -27,7 +27,12 @@ import javax.swing.event.DocumentEvent
 class PrToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = PrPanel(project)
-        toolWindow.contentManager.addContent(ContentFactory.getInstance().createContent(panel, "", false))
+        listOf("Pull Requests" to panel, "Work Items" to WorkItemsPanel(project), "Pipelines" to PipelinesPanel(project))
+            .forEach { (name, view) ->
+                val content = ContentFactory.getInstance().createContent(view, name, false)
+                content.isCloseable = false
+                toolWindow.contentManager.addContent(content)
+            }
         Inbox.get(project).refresh()
         // The default height of a bottom tool window is too small for a review: enlarge it, once.
         val properties = PropertiesComponent.getInstance()
@@ -158,10 +163,12 @@ private class PrPanel(private val project: Project) : JPanel(BorderLayout()) {
                 ?: found.entries.firstOrNull()?.toPair()
                 ?: throw AdoException("No Azure DevOps remote found in this project.")
             val api = AdoApi.current()
-            Triple(entry, api.branches(entry.first), api.defaultBranch(entry.first))
-        }) { (entry, branches, default) ->
+            val template = findTemplate(java.io.File(entry.second.root.path))
+            Triple(entry, api.branches(entry.first), api.defaultBranch(entry.first) to template)
+        }) { (entry, branches, defaults) ->
+            val (default, template) = defaults
             val (repo, local) = entry
-            val dialog = CreatePrDialog(project, repo, branches, local.currentBranchName, default)
+            val dialog = CreatePrDialog(project, repo, branches, local.currentBranchName, default, template)
             if (!dialog.showAndGet()) return@background
             val source = dialog.source.selectedItem as String
             val target = dialog.target.selectedItem as String

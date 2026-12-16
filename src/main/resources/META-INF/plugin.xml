@@ -2,7 +2,7 @@
     <id>dev.adoreview.tfs</id>
     <name>Azure DevOps Server Review</name>
     <vendor>adoreview</vendor>
-    <description>Pull request review for on-premises Azure DevOps Server with Windows (NTLM/Kerberos) authentication: active pull requests of the open project, diffs, line comments, replies, votes, pull request creation, notifications, a branch graph and links to the server web pages.</description>
+    <description>Pull request review for on-premises Azure DevOps Server with Windows (NTLM/Kerberos) authentication: active pull requests of the open project, diffs, line comments, replies, votes, pull request creation and completion, reviewers, merge readiness, suggested changes, work items, pipelines and approvals, notifications, a branch graph and links to the server web pages.</description>
     <depends>com.intellij.modules.platform</depends>
     <depends>Git4Idea</depends>
     <extensions defaultExtensionNs="com.intellij">

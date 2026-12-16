@@ -19,6 +19,7 @@ data class PullRequest(
     val source: String, val target: String, val isDraft: Boolean, val reviewers: List<Reviewer>,
     val authorId: String = "", val repoId: String = "", val created: String = "",
     val mergeStatus: String = "", val sourceCommit: String = "",
+    val projectId: String = "", val autoCompleteBy: String = "",
 ) {
     val hasConflicts get() = mergeStatus == "conflicts"
     val sourceBranch get() = source.removePrefix("refs/heads/")
@@ -36,6 +37,7 @@ data class Person(val id: String, val name: String)
 data class Build(
     val id: Int, val number: String, val pipeline: String, val status: String, val result: String,
     val branch: String, val time: String, val requestedFor: String,
+    val definitionId: Int = 0, val project: String = "",
 ) {
     /** What to show: the result once finished, the progress before that. */
     val state get() = result.ifEmpty { status }
@@ -54,14 +56,14 @@ data class CommentThread(
 
 /** Azure DevOps Server 2022 REST API (version 7.0). All calls block: never call from the UI thread. */
 class AdoApi(collectionUrl: String, private val transport: (method: String, url: String, body: String?) -> RawHttp.Response) {
-    private val base = collectionUrl.trimEnd('/')
+    internal val base = collectionUrl.trimEnd('/')
     private var myself: Person? = null
 
-    private fun seg(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
-    private fun git(r: RepoRef) = "$base/${seg(r.project)}/_apis/git/repositories/${seg(r.repo)}"
-    private fun pr(p: PullRequest) = "${git(p.repo)}/pullRequests/${p.id}"
+    internal fun seg(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+    internal fun git(r: RepoRef) = "$base/${seg(r.project)}/_apis/git/repositories/${seg(r.repo)}"
+    internal fun pr(p: PullRequest) = "${git(p.repo)}/pullRequests/${p.id}"
 
-    private fun call(method: String, url: String, body: JsonElement? = null): JsonObject {
+    internal fun call(method: String, url: String, body: JsonElement? = null): JsonObject {
         fun send(version: String) =
             transport(method, url + (if ('?' in url) "&" else "?") + "api-version=$version", body?.toString())
         var r = send("7.0")
@@ -86,6 +88,7 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
         },
         o.obj("createdBy")?.str("id").orEmpty(), o.obj("repository")?.str("id").orEmpty(), o.str("creationDate"),
         o.str("mergeStatus"), o.obj("lastMergeSourceCommit")?.str("commitId").orEmpty(),
+        o.obj("repository")?.obj("project")?.str("id").orEmpty(), o.obj("autoCompleteSetBy")?.str("id").orEmpty().takeUnless { it.startsWith("00000000-") }.orEmpty(),
     )
 
     /** The signed-in user, asked once. */
@@ -197,15 +200,22 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
     fun builds(repo: RepoRef, repoId: String, ref: String? = null, top: Int = 30): List<Build> = call(
         "GET", "$base/${seg(repo.project)}/_apis/build/builds?repositoryId=${seg(repoId)}&repositoryType=TfsGit" +
                 "&queryOrder=queueTimeDescending&\$top=$top" + (ref?.let { "&branchName=${seg(it)}" } ?: "")
-    ).objects("value").map {
-        Build(it.int("id"), it.str("buildNumber"), it.obj("definition")?.str("name").orEmpty(), it.str("status"),
-            it.str("result"), it.str("sourceBranch"), it.str("finishTime").ifEmpty { it.str("queueTime") },
-            it.obj("requestedFor")?.str("displayName").orEmpty())
-    }
+    ).objects("value").map(::toBuild)
+
+    internal fun toBuild(o: JsonObject) = Build(
+        o.int("id"), o.str("buildNumber"), o.obj("definition")?.str("name").orEmpty(), o.str("status"), o.str("result"),
+        o.str("sourceBranch"), o.str("finishTime").ifEmpty { o.str("queueTime") },
+        o.obj("requestedFor")?.str("displayName").orEmpty(), o.obj("definition")?.int("id") ?: 0,
+        o.obj("project")?.str("name").orEmpty(),
+    )
 
     /** Work items linked to the pull request. */
     fun workItems(p: PullRequest): List<WorkItem> {
         val ids = call("GET", "${pr(p)}/workitems").objects("value").map { it.int("id") }.filter { it > 0 }.take(200)
+        return workItemsById(ids)
+    }
+
+    internal fun workItemsById(ids: List<Int>): List<WorkItem> {
         if (ids.isEmpty()) return emptyList()
         return call("GET", "$base/_apis/wit/workitems?ids=${ids.joinToString(",")}" +
                 "&fields=System.Title,System.State,System.WorkItemType").objects("value").map {
@@ -226,7 +236,7 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
             "title" to title, "description" to description, "isDraft" to draft
         )).int("pullRequestId")
 
-    private fun json(vararg pairs: Pair<String, Any>) = JsonObject().apply {
+    internal fun json(vararg pairs: Pair<String, Any>) = JsonObject().apply {
         pairs.forEach { (k, v) ->
             when (v) {
                 is Number -> addProperty(k, v)
@@ -265,8 +275,8 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
     }
 }
 
-private fun JsonObject.str(name: String): String = get(name)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
-private fun JsonObject.int(name: String): Int = get(name)?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
-private fun JsonObject.obj(name: String): JsonObject? = get(name)?.takeIf { it.isJsonObject }?.asJsonObject
-private fun JsonObject.objects(name: String): List<JsonObject> =
+internal fun JsonObject.str(name: String): String = get(name)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+internal fun JsonObject.int(name: String): Int = get(name)?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
+internal fun JsonObject.obj(name: String): JsonObject? = get(name)?.takeIf { it.isJsonObject }?.asJsonObject
+internal fun JsonObject.objects(name: String): List<JsonObject> =
     get(name)?.takeIf { it.isJsonArray }?.asJsonArray?.map { it.asJsonObject }.orEmpty()
