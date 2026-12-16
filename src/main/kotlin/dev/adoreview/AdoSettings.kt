@@ -12,8 +12,7 @@ import com.intellij.openapi.components.service
 
 enum class AuthMode(val label: String) {
     WINDOWS_SSO("Windows single sign-on (current Windows user)"),
-    NTLM_CREDENTIALS("Windows authentication with user name and password"),
-    JDK_BUILTIN("Java built-in (legacy, for comparison)");
+    NTLM_CREDENTIALS("Windows authentication with user name and password");
 
     override fun toString() = label
 }
@@ -30,6 +29,8 @@ class AdoSettings : PersistentStateComponent<AdoSettings.State> {
     private var state = State()
     override fun getState() = state
     override fun loadState(s: State) { state = s }
+
+    val mode get() = AuthMode.values().firstOrNull { it.name == state.authMode } ?: AuthMode.WINDOWS_SSO
 
     var password: String
         get() = PasswordSafe.instance.getPassword(attrs()) ?: ""

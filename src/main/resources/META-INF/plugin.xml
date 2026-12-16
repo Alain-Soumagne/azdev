@@ -2,11 +2,16 @@
     <id>dev.adoreview.tfs</id>
     <name>Azure DevOps Server Review</name>
     <vendor>adoreview</vendor>
-    <description>Pull request review for on-premises Azure DevOps Server with Windows (NTLM/Kerberos) authentication. Foundation build: connection settings and connection test only.</description>
+    <description>Pull request review for on-premises Azure DevOps Server with Windows (NTLM/Kerberos) authentication: active pull requests of the open project, diffs, line comments, replies, votes and pull request creation.</description>
     <depends>com.intellij.modules.platform</depends>
+    <depends>Git4Idea</depends>
     <extensions defaultExtensionNs="com.intellij">
         <applicationService serviceImplementation="dev.adoreview.AdoSettings"/>
         <applicationConfigurable parentId="tools" instance="dev.adoreview.AdoConfigurable"
                                  id="dev.adoreview.settings" displayName="Azure DevOps Server"/>
+        <toolWindow id="Azure PRs" anchor="bottom" icon="AllIcons.Vcs.Merge"
+                    factoryClass="dev.adoreview.PrToolWindowFactory"/>
+        <notificationGroup id="Azure DevOps Server Review" displayType="BALLOON"/>
+        <diff.DiffExtension implementation="dev.adoreview.CommentDiffExtension"/>
     </extensions>
 </idea-plugin>

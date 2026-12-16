@@ -34,20 +34,31 @@ class RawHttp(private val uri: URI) : AutoCloseable {
         return s
     }
 
-    fun get(authorization: String? = null): Response {
-        val path = (uri.rawPath.ifEmpty { "/" }) + (uri.rawQuery?.let { "?$it" } ?: "")
+    fun send(method: String, target: URI, body: String? = null, authorization: String? = null): Response {
+        val path = (target.rawPath.ifEmpty { "/" }) + (target.rawQuery?.let { "?$it" } ?: "")
+        val bytes = body?.toByteArray(Charsets.UTF_8)
         val sb = StringBuilder()
-        sb.append("GET $path HTTP/1.1\r\n")
+        sb.append("$method $path HTTP/1.1\r\n")
         sb.append("Host: ${uri.host}${if (uri.port > 0) ":" + uri.port else ""}\r\n")
         sb.append("Accept: application/json\r\n")
         sb.append("User-Agent: ado-review-plugin\r\n")
         sb.append("Connection: keep-alive\r\n")
+        if (bytes != null) sb.append("Content-Type: application/json; charset=utf-8\r\n")
+        if (bytes != null || method != "GET") sb.append("Content-Length: ${bytes?.size ?: 0}\r\n")
         if (authorization != null) sb.append("Authorization: $authorization\r\n")
         sb.append("\r\n")
         output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        if (bytes != null) output.write(bytes)
         output.flush()
-        return read()
+        var r = read()
+        while (r.status in 100..199) r = read()
+        if (r.all("Connection").any { it.equals("close", true) }) close()
+        return r
     }
+
+    fun get(authorization: String? = null) = send("GET", uri, authorization = authorization)
+
+    val isClosed get() = socket.isClosed
 
     private fun line(): String? {
         val b = ByteArrayOutputStream()

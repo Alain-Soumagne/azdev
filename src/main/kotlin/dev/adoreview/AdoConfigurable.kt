@@ -1,6 +1,7 @@
 package dev.adoreview
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.openapi.ui.DialogPanel
 import com.intellij.ui.components.JBPasswordField
@@ -17,6 +18,11 @@ class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
     private lateinit var urlField: javax.swing.JTextField
     private lateinit var userField: javax.swing.JTextField
 
+    override fun apply() {
+        super.apply()
+        AdoApi.reset()
+    }
+
     override fun createPanel(): DialogPanel = panel {
         row("Collection URL:") {
             urlField = textField().columns(COLUMNS_LARGE)
@@ -25,11 +31,11 @@ class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
         }
         row("Authentication:") {
             modeCombo = comboBox(AuthMode.values().toList())
-                .bindItem({ AuthMode.valueOf(s.state.authMode) }, { s.state.authMode = (it ?: AuthMode.WINDOWS_SSO).name })
+                .bindItem({ s.mode }, { s.state.authMode = (it ?: AuthMode.WINDOWS_SSO).name })
                 .component
         }
         row("User name:") {
-            userField = textField().bindText(s.state::userName).comment("DOMAIN\\user, only for NTLM with credentials").component
+            userField = textField().bindText(s.state::userName).comment("DOMAIN\\user, only for authentication with user name and password").component
         }
         row("Password:") {
             cell(passwordField).columns(COLUMNS_MEDIUM)
@@ -46,13 +52,14 @@ class AdoConfigurable : BoundConfigurable("Azure DevOps Server") {
                 val pwd = String(passwordField.password)
                 output.text = "Testing..."
                 btn.isEnabled = false
+                val modality = ModalityState.stateForComponent(btn)
                 ApplicationManager.getApplication().executeOnPooledThread {
                     val r = AdoClient.test(url, mode, user, pwd)
-                    ApplicationManager.getApplication().invokeLater {
+                    ApplicationManager.getApplication().invokeLater({
                         output.text = r.report
                         output.caretPosition = 0
                         btn.isEnabled = true
-                    }
+                    }, modality)
                 }
             }
             cell(btn)

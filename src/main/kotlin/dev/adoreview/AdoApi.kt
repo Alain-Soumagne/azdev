@@ -1,0 +1,207 @@
+package dev.adoreview
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import java.net.URI
+import java.net.URLEncoder
+
+data class RepoRef(val project: String, val repo: String) {
+    override fun toString() = "$project/$repo"
+}
+
+data class PullRequest(
+    val repo: RepoRef, val id: Int, val title: String, val description: String, val author: String,
+    val source: String, val target: String, val isDraft: Boolean, val reviewers: List<Pair<String, Int>>
+) {
+    val sourceBranch get() = source.removePrefix("refs/heads/")
+    val targetBranch get() = target.removePrefix("refs/heads/")
+}
+
+data class Iteration(val id: Int, val sourceCommit: String, val baseCommit: String)
+
+data class Change(val path: String, val originalPath: String, val type: String, val trackingId: Int)
+
+data class Comment(val id: Int, val author: String, val date: String, val content: String)
+
+/** Line range in one side of a diff. Lines and offsets are 1-based, like the server's. */
+data class Anchor(val rightSide: Boolean, val startLine: Int, val endLine: Int, val endOffset: Int)
+
+data class CommentThread(
+    val id: Int, val status: String, val filePath: String?, val anchor: Anchor?, val comments: List<Comment>
+) {
+    val isResolved get() = status != "active" && status != "pending" && status != "unknown"
+}
+
+/** Azure DevOps Server 2022 REST API (version 7.0). All calls block: never call from the UI thread. */
+class AdoApi(collectionUrl: String, private val transport: (method: String, url: String, body: String?) -> RawHttp.Response) {
+    private val base = collectionUrl.trimEnd('/')
+    private var myId: String? = null
+
+    private fun seg(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+    private fun git(r: RepoRef) = "$base/${seg(r.project)}/_apis/git/repositories/${seg(r.repo)}"
+    private fun pr(p: PullRequest) = "${git(p.repo)}/pullRequests/${p.id}"
+
+    private fun call(method: String, url: String, body: JsonElement? = null): JsonObject {
+        val full = url + (if ('?' in url) "&" else "?") + "api-version=7.0"
+        val r = transport(method, full, body?.toString())
+        if (r.status == 401) throw AdoException("Authentication refused (HTTP 401). Check Settings > Tools > Azure DevOps Server.")
+        if (r.status !in 200..299) {
+            val message = runCatching { JsonParser.parseString(r.body).asJsonObject.str("message") }.getOrDefault("")
+            throw AdoException("HTTP ${r.status}" + if (message.isEmpty()) "" else ": $message")
+        }
+        return if (r.body.isBlank()) JsonObject() else JsonParser.parseString(r.body).asJsonObject
+    }
+
+    fun activePullRequests(repo: RepoRef): List<PullRequest> =
+        call("GET", "${git(repo)}/pullrequests?searchCriteria.status=active&\$top=200").objects("value").map { toPr(repo, it) }
+
+    private fun toPr(repo: RepoRef, o: JsonObject) = PullRequest(
+        repo, o.int("pullRequestId"), o.str("title"), o.str("description"), o.obj("createdBy")?.str("displayName").orEmpty(),
+        o.str("sourceRefName"), o.str("targetRefName"), o.get("isDraft")?.asBoolean == true,
+        o.objects("reviewers").map { it.str("displayName") to it.int("vote") }
+    )
+
+    fun latestIteration(p: PullRequest): Iteration {
+        val last = call("GET", "${pr(p)}/iterations").objects("value").maxByOrNull { it.int("id") }
+            ?: throw AdoException("This pull request has no iteration yet.")
+        val source = last.obj("sourceRefCommit")?.str("commitId").orEmpty()
+        val base = (last.obj("commonRefCommit") ?: last.obj("targetRefCommit"))?.str("commitId").orEmpty()
+        return Iteration(last.int("id"), source, base)
+    }
+
+    fun changes(p: PullRequest, iteration: Iteration): List<Change> {
+        val all = mutableListOf<Change>()
+        var skip = 0
+        while (true) {
+            val page = call("GET", "${pr(p)}/iterations/${iteration.id}/changes?\$top=1000&\$skip=$skip")
+            page.objects("changeEntries").forEach {
+                val item = it.obj("item") ?: return@forEach
+                if (item.get("isFolder")?.asBoolean == true) return@forEach
+                val path = item.str("path").ifEmpty { it.str("originalPath") }
+                all += Change(path, it.str("originalPath").ifEmpty { path }, it.str("changeType"), it.int("changeTrackingId"))
+            }
+            val next = page.int("nextSkip")
+            if (next <= skip) return all
+            skip = next
+        }
+    }
+
+    /** Text of a file at a commit, or null for a binary file. */
+    fun fileContent(repo: RepoRef, path: String, commit: String): String? {
+        val o = call("GET", "${git(repo)}/items?path=${seg(path)}&versionDescriptor.version=$commit" +
+                "&versionDescriptor.versionType=commit&includeContent=true&includeContentMetadata=true&\$format=json")
+        if (o.obj("contentMetadata")?.get("isBinary")?.asBoolean == true) return null
+        return o.str("content").removePrefix("﻿").replace("\r\n", "\n").replace('\r', '\n')
+    }
+
+    fun threads(p: PullRequest, iteration: Iteration): List<CommentThread> =
+        call("GET", "${pr(p)}/threads?\$iteration=${iteration.id}&\$baseIteration=0").objects("value")
+            .filter { it.get("isDeleted")?.asBoolean != true }
+            .mapNotNull { t ->
+                val comments = t.objects("comments")
+                    .filter { it.get("isDeleted")?.asBoolean != true && it.str("commentType") != "system" }
+                    .map { Comment(it.int("id"), it.obj("author")?.str("displayName").orEmpty(), it.str("publishedDate"), it.str("content")) }
+                if (comments.isEmpty()) return@mapNotNull null
+                val context = t.obj("threadContext")
+                val right = context?.obj("rightFileStart") != null
+                val side = if (right) "right" else "left"
+                val start = context?.obj("${side}FileStart")
+                val end = context?.obj("${side}FileEnd") ?: start
+                val anchor = if (start != null && end != null)
+                    Anchor(right, start.int("line"), end.int("line"), end.int("offset")) else null
+                CommentThread(t.int("id"), t.str("status").ifEmpty { "unknown" }, context?.str("filePath"), anchor, comments)
+            }
+
+    /** New discussion: general when [change] is null, on a file otherwise, on lines when [anchor] is set. */
+    fun createThread(p: PullRequest, text: String, iteration: Iteration? = null, change: Change? = null, anchor: Anchor? = null) {
+        val body = json("status" to "active")
+        body.add("comments", JsonArray().apply { add(json("parentCommentId" to 0, "content" to text, "commentType" to "text")) })
+        if (change != null && iteration != null) {
+            val context = json("filePath" to if (anchor?.rightSide == false) change.originalPath else change.path)
+            if (anchor != null) {
+                val side = if (anchor.rightSide) "right" else "left"
+                context.add("${side}FileStart", json("line" to anchor.startLine, "offset" to 1))
+                context.add("${side}FileEnd", json("line" to anchor.endLine, "offset" to anchor.endOffset))
+            }
+            body.add("threadContext", context)
+            body.add("pullRequestThreadContext", json("changeTrackingId" to change.trackingId).apply {
+                add("iterationContext", json("firstComparingIteration" to iteration.id, "secondComparingIteration" to iteration.id))
+            })
+        }
+        call("POST", "${pr(p)}/threads", body)
+    }
+
+    fun reply(p: PullRequest, thread: CommentThread, text: String) {
+        call("POST", "${pr(p)}/threads/${thread.id}/comments",
+            json("parentCommentId" to thread.comments.first().id, "content" to text, "commentType" to "text"))
+    }
+
+    fun setStatus(p: PullRequest, thread: CommentThread, status: String) {
+        call("PATCH", "${pr(p)}/threads/${thread.id}", json("status" to status))
+    }
+
+    /** vote: 10 approved, 5 approved with suggestions, 0 reset, -5 waiting for author, -10 rejected. */
+    fun vote(p: PullRequest, vote: Int) {
+        val id = myId ?: call("GET", "$base/_apis/connectionData?connectOptions=none&lastChangeId=-1&lastChangeId64=-1")
+            .obj("authenticatedUser")?.str("id")?.also { myId = it }
+            ?: throw AdoException("Cannot read your user id.")
+        call("PUT", "${pr(p)}/reviewers/$id", json("vote" to vote))
+    }
+
+    fun branches(repo: RepoRef): List<String> =
+        call("GET", "${git(repo)}/refs?filter=heads/").objects("value").map { it.str("name").removePrefix("refs/heads/") }
+
+    fun defaultBranch(repo: RepoRef): String = call("GET", git(repo)).str("defaultBranch").removePrefix("refs/heads/")
+
+    fun createPullRequest(repo: RepoRef, source: String, target: String, title: String, description: String, draft: Boolean): Int =
+        call("POST", "${git(repo)}/pullrequests", json(
+            "sourceRefName" to "refs/heads/$source", "targetRefName" to "refs/heads/$target",
+            "title" to title, "description" to description, "isDraft" to draft
+        )).int("pullRequestId")
+
+    private fun json(vararg pairs: Pair<String, Any>) = JsonObject().apply {
+        pairs.forEach { (k, v) ->
+            when (v) {
+                is Number -> addProperty(k, v)
+                is Boolean -> addProperty(k, v)
+                else -> addProperty(k, v.toString())
+            }
+        }
+    }
+
+    companion object {
+        private var cached: Pair<String, AdoApi>? = null
+        private var session: AdoSession? = null
+
+        /** Client for the current settings. Reads the password store: call from a background thread. */
+        @Synchronized
+        fun current(): AdoApi {
+            val settings = AdoSettings.get()
+            val url = settings.state.collectionUrl.trim().trimEnd('/')
+            if (url.isEmpty()) throw AdoException("Set the collection URL in Settings > Tools > Azure DevOps Server.")
+            val mode = settings.mode
+            val user = settings.state.userName
+            val password = if (mode == AuthMode.NTLM_CREDENTIALS) settings.password else ""
+            val key = listOf(url, mode.name, user, password.hashCode().toString()).joinToString("\n")
+            cached?.takeIf { it.first == key }?.let { return it.second }
+            session?.close()
+            val s = AdoSession(URI(url), mode, user, password).also { session = it }
+            return AdoApi(url, s::send).also { cached = key to it }
+        }
+
+        @Synchronized
+        fun reset() {
+            cached = null
+            session?.close()
+            session = null
+        }
+    }
+}
+
+private fun JsonObject.str(name: String): String = get(name)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+private fun JsonObject.int(name: String): Int = get(name)?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
+private fun JsonObject.obj(name: String): JsonObject? = get(name)?.takeIf { it.isJsonObject }?.asJsonObject
+private fun JsonObject.objects(name: String): List<JsonObject> =
+    get(name)?.takeIf { it.isJsonArray }?.asJsonArray?.map { it.asJsonObject }.orEmpty()

@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "dev.adoreview"
-version = providers.gradleProperty("pluginVersion").getOrElse("0.1.1")
+version = providers.gradleProperty("pluginVersion").getOrElse("0.2.0")
 
 repositories {
     mavenCentral()
@@ -13,8 +13,11 @@ repositories {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     intellijPlatform {
         intellijIdea("2026.2.1")
+        bundledPlugin("Git4Idea")
+        testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Platform)
         pluginVerifier()
         zipSigner()
     }
@@ -28,8 +31,16 @@ intellijPlatform {
         }
     }
     pluginVerification {
-        ides { recommended() }
+        ides {
+            // -PlocalIde=/path/to/IDE verifies against an installed IDE instead of downloading one.
+            val localIde = providers.gradleProperty("localIde").orNull
+            if (localIde != null) local(file(localIde)) else recommended()
+        }
     }
 }
 
-kotlin { jvmToolchain(25) }
+kotlin {
+    jvmToolchain(25)
+    // Do not generate bridges for interface defaults: they show up as deprecated API usages.
+    compilerOptions { jvmDefault.set(org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode.NO_COMPATIBILITY) }
+}
