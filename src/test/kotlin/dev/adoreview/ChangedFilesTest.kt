@@ -74,6 +74,51 @@ class ChangedFilesTest : BasePlatformTestCase() {
         picture(files, "list")
     }
 
+    fun testViewedFilesLeaveTheListAndTheSelectionMovesOn() {
+        val review = review(3)
+        val files = ChangedFiles { review }.apply { install({}, DefaultActionGroup()); show(changes) }
+        review.onChange { files.refresh() } // as the pull request panel does
+        val list = UIUtil.findComponentOfType(files, JBList::class.java)!!
+        val event = TestActionEvent.createTestEvent()
+        files.toReviewToggle.setSelected(event, true)
+        try {
+            list.selectedIndex = 1
+            press(list, KeyEvent.VK_SPACE)
+            assertEquals(changes.size - 1, files.shownCount)
+            assertEquals(1, list.selectedIndex)
+            assertNotNull(files.single())
+
+            // A mark set elsewhere, from the diff for instance, also removes the file.
+            review.setViewed(changes, true)
+            files.refresh()
+            assertEquals(0, files.shownCount)
+            assertEquals("Nothing left to review", list.emptyText.text)
+        } finally {
+            files.toReviewToggle.setSelected(event, false)
+        }
+        assertEquals(changes.size, files.shownCount)
+    }
+
+    fun testHiddenKindsAreNotListedNorMarked() {
+        val review = review(4)
+        val mixed = listOf(change("/a.kt"), Change("/b.kt", "/b.kt", "edit", 0, "b"),
+            Change("/c.kt", "/old.kt", "edit, rename", 0, "c"), Change("/d.kt", "/d.kt", "delete", 0, "d"))
+        val files = ChangedFiles { review }.apply { install({}, DefaultActionGroup()); show(mixed) }
+        val list = UIUtil.findComponentOfType(files, JBList::class.java)!!
+        val event = TestActionEvent.createTestEvent()
+        files.kindToggles[ChangeKind.ADDED.ordinal].setSelected(event, false)
+        files.kindToggles[ChangeKind.RENAMED.ordinal].setSelected(event, false)
+        assertEquals(2, files.shownCount)
+
+        list.selectedIndices = intArrayOf(0, 1)
+        press(list, KeyEvent.VK_SPACE)
+        assertEquals(listOf("/b.kt", "/d.kt"), mixed.filter(review::isViewed).map { it.path })
+
+        files.resetKinds()
+        files.show(mixed)
+        assertEquals(4, files.shownCount)
+    }
+
     /** Renders off screen when ADOREVIEW_PICTURES names a folder, to look at the layout. */
     private fun picture(component: JComponent, name: String) {
         val folder = System.getenv("ADOREVIEW_PICTURES") ?: return

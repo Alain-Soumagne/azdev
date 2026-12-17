@@ -1,10 +1,12 @@
 package dev.adoreview
 
+import com.intellij.execution.runners.ExecutionUtil
 import com.intellij.icons.AllIcons
 import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.actionSystem.ActionGroup
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.DumbAwareToggleAction
 import com.intellij.ui.*
@@ -24,6 +26,16 @@ import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreePath
 
 private const val TREE_KEY = "adoreview.files.tree"
+private const val TO_REVIEW_KEY = "adoreview.files.toReview"
+
+/** The kind of a change, as its letter in the list shows it. */
+enum class ChangeKind(private val mark: String, val label: String) {
+    ADDED("A", "Added"), MODIFIED("M", "Modified"), DELETED("D", "Deleted"), RENAMED("R", "Renamed");
+
+    companion object {
+        fun of(change: Change) = changeMark(change.type).first.let { letter -> entries.first { it.mark == letter } }
+    }
+}
 
 /** The files of a pull request, as a flat list or as a folder tree. Both allow selecting several entries. */
 class ChangedFiles(private val review: () -> Review?) : JPanel(CardLayout()) {
@@ -31,13 +43,65 @@ class ChangedFiles(private val review: () -> Review?) : JPanel(CardLayout()) {
     private val list = JBList(model)
     private val treeModel = DefaultTreeModel(DefaultMutableTreeNode())
     private val tree = Tree(treeModel)
-    private var changes: List<Change> = emptyList()
+    private var all: List<Change> = emptyList()
+    private var changes: List<Change> = emptyList() // those the filters let through
+    private var toReviewOnly = PropertiesComponent.getInstance().getBoolean(TO_REVIEW_KEY, false)
+    private val hidden = mutableSetOf<ChangeKind>()
+
+    /** Told when the user changes a filter. */
+    var onFilter: () -> Unit = {}
+
+    /** How many files are listed, out of all those of the pull request. */
+    val shownCount get() = changes.size
     private var asTree = PropertiesComponent.getInstance().getBoolean(TREE_KEY, false)
 
     val treeToggle = object : DumbAwareToggleAction("Show as Tree", null, AllIcons.Actions.GroupByPackage) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
         override fun isSelected(e: AnActionEvent) = asTree
         override fun setSelected(e: AnActionEvent, state: Boolean) = switchTo(state)
+    }
+
+    val toReviewToggle = object : DumbAwareToggleAction("Show Only Files to Review", null, AllIcons.Actions.ToggleVisibility) {
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+        override fun isSelected(e: AnActionEvent) = toReviewOnly
+        override fun setSelected(e: AnActionEvent, state: Boolean) {
+            toReviewOnly = state
+            PropertiesComponent.getInstance().setValue(TO_REVIEW_KEY, state)
+            filtersChanged()
+        }
+    }
+
+    /** One checkbox per kind of change the pull request has. */
+    val kindToggles = ChangeKind.entries.map { kind ->
+        object : DumbAwareToggleAction(kind.label) {
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+            override fun update(e: AnActionEvent) {
+                super.update(e)
+                val count = all.count { ChangeKind.of(it) == kind }
+                e.presentation.setText("${kind.label} ($count)", false)
+                e.presentation.isVisible = count > 0
+            }
+            override fun isSelected(e: AnActionEvent) = kind !in hidden
+            override fun setSelected(e: AnActionEvent, state: Boolean) {
+                if (state) hidden.remove(kind) else hidden.add(kind)
+                filtersChanged()
+            }
+        }
+    }
+
+    val kindFilter = object : DefaultActionGroup(kindToggles) {
+        init {
+            templatePresentation.text = "Filter by Change Type"
+            templatePresentation.icon = AllIcons.General.Filter
+            templatePresentation.isPopupGroup = true
+        }
+
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+        override fun update(e: AnActionEvent) {
+            // A dot tells that some files are hidden.
+            e.presentation.icon = if (hidden.isEmpty()) AllIcons.General.Filter
+            else ExecutionUtil.getLiveIndicator(AllIcons.General.Filter)
+        }
     }
 
     init {
@@ -57,8 +121,6 @@ class ChangedFiles(private val review: () -> Review?) : JPanel(CardLayout()) {
         }
         tree.isRootVisible = false
         tree.showsRootHandles = true
-        list.emptyText.text = "No file"
-        tree.emptyText.text = "No file"
         add(JBScrollPane(list).apply { border = JBUI.Borders.empty() }, "list")
         add(JBScrollPane(tree).apply { border = JBUI.Borders.empty() }, "tree")
         (layout as CardLayout).show(this, if (asTree) "tree" else "list")
@@ -81,6 +143,12 @@ class ChangedFiles(private val review: () -> Review?) : JPanel(CardLayout()) {
     private fun SimpleColoredComponent.folder(folder: Folder) {
         val r = review() ?: return
         val inside = folder.all()
+        if (toReviewOnly) {
+            icon = AllIcons.Nodes.Folder
+            append(folder.name)
+            append("   ${inside.size} to review", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
+            return
+        }
         val viewed = inside.count(r::isViewed)
         val done = viewed == inside.size
         icon = if (done) AllIcons.Actions.Checked else AllIcons.Nodes.Folder
@@ -89,23 +157,63 @@ class ChangedFiles(private val review: () -> Review?) : JPanel(CardLayout()) {
     }
 
     fun show(new: List<Change>) {
+        all = new.sortedBy { it.path }
+        rebuild()
+    }
+
+    /** Another pull request has other kinds of changes: show them all again. */
+    fun resetKinds() = hidden.clear()
+
+    /** Marks or comment counts moved: same files, new rendering, unless a viewed file has to leave the list. */
+    fun refresh() {
+        if (filtered() == changes) {
+            list.repaint()
+            nodes().forEach(treeModel::nodeChanged)
+            return
+        }
+        val index = list.minSelectionIndex
+        val row = tree.minSelectionRow
+        rebuild()
+        // The selected files left the list: go on with the file that took their place.
+        if (selected().isNotEmpty() || selectedFolders().isNotEmpty()) return
+        if (!asTree) {
+            if (index >= 0 && changes.isNotEmpty()) list.selectedIndex = index.coerceAtMost(changes.lastIndex)
+        } else if (row >= 0) {
+            fun isFile(r: Int) = (tree.getPathForRow(r).lastPathComponent as DefaultMutableTreeNode).userObject is Change
+            val rows = 0 until tree.rowCount
+            (rows.firstOrNull { it >= row && isFile(it) } ?: rows.lastOrNull(::isFile))?.let { tree.setSelectionRow(it) }
+        }
+    }
+
+    private fun filtered(): List<Change> {
+        val r = review()
+        return all.filter { ChangeKind.of(it) !in hidden && !(toReviewOnly && r?.isViewed(it) == true) }
+    }
+
+    private fun filtersChanged() {
+        rebuild()
+        onFilter()
+    }
+
+    private fun rebuild() {
         val keep = selected().map { it.path }.toSet()
         val leadFolder = selectedFolders()
         val collapsed = nodes().filter { !it.isLeaf && !tree.isExpanded(TreePath(it.path)) }
             .mapNotNull { (it.userObject as? Folder)?.path }.toSet()
-        changes = new.sortedBy { it.path }
+        changes = filtered()
+        val empty = when {
+            all.isEmpty() -> "No file"
+            toReviewOnly && hidden.isEmpty() -> "Nothing left to review"
+            else -> "No file matches the filters"
+        }
+        list.emptyText.text = empty
+        tree.emptyText.text = empty
         model.replaceAll(changes)
         treeModel.setRoot(node(fileTree(changes)))
         TreeUtil.expandAll(tree)
         nodes().filter { (it.userObject as? Folder)?.path in collapsed }.toList().asReversed()
             .forEach { tree.collapsePath(TreePath(it.path)) }
         select(keep, leadFolder)
-    }
-
-    /** Marks or comment counts moved: same files, new rendering. */
-    fun refresh() {
-        list.repaint()
-        nodes().forEach(treeModel::nodeChanged)
     }
 
     /** Every selected file, those inside selected folders included. */
@@ -142,6 +250,7 @@ class ChangedFiles(private val review: () -> Review?) : JPanel(CardLayout()) {
             })
             object : DoubleClickListener() {
                 override fun onDoubleClick(event: MouseEvent): Boolean {
+                    if (toReviewOnly && onIcon(event)) return true // the marked file left: do not open the next one
                     if (single() == null) return false // a folder expands or collapses
                     open()
                     return true
@@ -157,7 +266,8 @@ class ChangedFiles(private val review: () -> Review?) : JPanel(CardLayout()) {
                 override fun mouseClicked(e: MouseEvent) {
                     if (!SwingUtilities.isLeftMouseButton(e) || e.isShiftDown || e.isControlDown || e.isMetaDown) return
                     // A double-click opens the file: its second click takes the mark of the first one back.
-                    if (e.clickCount <= 2 && onIcon(e)) toggleViewed()
+                    // With viewed files hidden, the second click would land on the next file.
+                    if (e.clickCount <= (if (toReviewOnly) 1 else 2) && onIcon(e)) toggleViewed()
                 }
             })
             PopupHandler.installPopupMenu(component, menu, "AdoReview.Files")

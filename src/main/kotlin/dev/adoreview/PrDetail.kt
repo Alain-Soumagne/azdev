@@ -97,6 +97,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             val p = review?.pr ?: return@addActionListener
             popup(addPeople, 0, addPeople.height, *reviewerActions(project, p) { refreshInbox() })
         }
+        files.onFilter = { review?.let(::showReview) }
         sinceBox.addActionListener { sinceMyReview = sinceBox.isSelected; reload() }
         openOnly.addActionListener { review?.let(::showThreads) }
     }
@@ -131,7 +132,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                     add(JPanel(BorderLayout()).apply {
                         border = JBUI.Borders.empty(2, 10)
                         add(progress, BorderLayout.WEST)
-                        add(row(sinceBox, toolbar(files, files.treeToggle)), BorderLayout.EAST)
+                        add(row(sinceBox, toolbar(files, files.toReviewToggle, files.kindFilter, files.treeToggle)), BorderLayout.EAST)
                     }, BorderLayout.NORTH)
                     add(files, BorderLayout.CENTER)
                 })
@@ -154,6 +155,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     fun show(selected: PullRequest) {
         if (pr?.repo != selected.repo || pr?.id != selected.id) {
             sinceMyReview = false
+            files.resetKinds()
             tabs.selectedIndex = 0
         }
         pr = selected
@@ -295,7 +297,8 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     private fun showReview(r: Review) {
         files.refresh()
         val viewed = r.changes.count(r::isViewed)
-        progress.text = "$viewed of ${r.changes.size} files viewed" + if (r.since != null) " (since your review)" else ""
+        progress.text = "$viewed of ${r.changes.size} files viewed" + (if (r.since != null) " (since your review)" else "") +
+            if (files.shownCount < r.changes.size) " \u00b7 ${files.shownCount} shown" else ""
         showThreads(r)
         draftBar.isVisible = r.drafts.isNotEmpty()
         draftLabel.text = "${r.drafts.size} comment(s) waiting to be published"
