@@ -5,6 +5,8 @@
     <description>Pull request review for on-premises Azure DevOps Server with Windows (NTLM/Kerberos) authentication: active pull requests of the open project, diffs, line comments, replies, votes, pull request creation and completion, reviewers, merge readiness, suggested changes, work items, pipelines and approvals, notifications, a branch graph and links to the server web pages.</description>
     <depends>com.intellij.modules.platform</depends>
     <depends>Git4Idea</depends>
+    <!-- From 2026.3, version control is a plugin of its own. It does not exist on 2026.2. -->
+    <depends optional="true" config-file="vcs-plugin.xml">com.intellij.platform.vcs</depends>
     <extensions defaultExtensionNs="com.intellij">
         <applicationService serviceImplementation="dev.adoreview.AdoSettings"/>
         <applicationConfigurable parentId="tools" instance="dev.adoreview.AdoConfigurable"

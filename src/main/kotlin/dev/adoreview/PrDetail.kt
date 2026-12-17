@@ -2,8 +2,10 @@ package dev.adoreview
 
 import com.intellij.icons.AllIcons
 import com.intellij.ide.BrowserUtil
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
-import com.intellij.openapi.fileTypes.FileTypeManager
+import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.*
@@ -64,8 +66,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         isVisible = false
     }
 
-    private val fileModel = CollectionListModel<Change>()
-    private val fileList = JBList(fileModel)
+    private val files = ChangedFiles { review }
     private val progress = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
     private val sinceBox = JBCheckBox("Only changes since my review")
     private val threadModel = CollectionListModel<CommentThread>()
@@ -130,9 +131,9 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
                     add(JPanel(BorderLayout()).apply {
                         border = JBUI.Borders.empty(2, 10)
                         add(progress, BorderLayout.WEST)
-                        add(sinceBox, BorderLayout.EAST)
+                        add(row(sinceBox, toolbar(files, files.treeToggle)), BorderLayout.EAST)
                     }, BorderLayout.NORTH)
-                    add(JBScrollPane(fileList).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
+                    add(files, BorderLayout.CENTER)
                 })
                 addTab("Discussions", JPanel(BorderLayout()).apply {
                     add(JPanel(BorderLayout()).apply {
@@ -183,7 +184,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
         if (review?.pr?.let { it.repo == selected.repo && it.id == selected.id } != true) {
             stopListening?.invoke()
             review = null
-            fileModel.removeAll()
+            files.show(emptyList())
             threadModel.removeAll()
             overview.clear()
             builds.clear()
@@ -207,9 +208,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
             refreshTabs(project, current)
             sinceBox.isVisible = current.reviewedBefore != null
             sinceBox.isSelected = current.since != null
-            val keep = fileList.selectedValue?.path
-            fileModel.replaceAll(current.changes.sortedBy { it.path })
-            fileModel.items.indexOfFirst { it.path == keep }.takeIf { it >= 0 }?.let { fileList.selectedIndex = it }
+            files.show(current.changes)
             showReview(current)
             overview.load(current)
         }
@@ -294,7 +293,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     }
 
     private fun showReview(r: Review) {
-        fileList.repaint()
+        files.refresh()
         val viewed = r.changes.count(r::isViewed)
         progress.text = "$viewed of ${r.changes.size} files viewed" + if (r.since != null) " (since your review)" else ""
         showThreads(r)
@@ -314,59 +313,35 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
     }
 
     private fun setUpFiles() {
-        fileList.cellRenderer = object : ColoredListCellRenderer<Change>() {
-            override fun customizeCellRenderer(list: JList<out Change>, value: Change, index: Int, selected: Boolean, hasFocus: Boolean) {
-                val r = review ?: return
-                val viewed = r.isViewed(value)
-                val name = value.path.substringAfterLast('/')
-                icon = if (viewed) AllIcons.Actions.Checked else FileTypeManager.getInstance().getFileTypeByFileName(name).icon
-                val (letter, color) = changeMark(value.type)
-                append("$letter  ", SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, color))
-                append(name, if (viewed) SimpleTextAttributes.GRAYED_ATTRIBUTES else SimpleTextAttributes.REGULAR_ATTRIBUTES)
-                val open = r.threadsOf(value).count { !it.isResolved }
-                if (open > 0) append("  $open open", SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, Palette.amber))
-                val drafts = r.draftsOf(value).size
-                if (drafts > 0) append("  $drafts draft", SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, Palette.blue))
-                append("   ${value.path.substringBeforeLast('/')}", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
-            }
-        }
-        fileList.emptyText.text = "No file"
-        fun selected() = fileList.selectedValue
         fun open() {
             val r = review ?: return
-            openDiff(project, r, selected() ?: return)
+            openDiff(project, r, files.single() ?: return)
         }
-        fun toggle() {
-            val r = review ?: return
-            val change = selected() ?: return
-            r.setViewed(change, !r.isViewed(change))
-            if (r.isViewed(change)) closeIfAllViewed(project, r)
-        }
-        onActivate(fileList, ::open)
-        fileList.addKeyListener(object : KeyAdapter() {
-            override fun keyPressed(e: KeyEvent) { if (e.keyCode == KeyEvent.VK_SPACE) toggle() }
-        })
-        fileList.addMouseListener(object : MouseAdapter() {
-            // A click on the icon marks the file as viewed.
-            override fun mouseClicked(e: MouseEvent) {
-                val index = fileList.locationToIndex(e.point)
-                // A double-click opens the file: its second click takes the mark of the first one back.
-                if (index >= 0 && e.clickCount <= 2 && e.x < JBUI.scale(26)) toggle()
+        val mark = object : DumbAwareAction("Mark as Viewed", null, AllIcons.Actions.Checked) {
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+            override fun update(e: AnActionEvent) {
+                val r = review
+                val changes = files.selected()
+                val count = if (changes.size > 1) " ${changes.size} Files" else ""
+                val not = if (r != null && changes.isNotEmpty() && changes.all(r::isViewed)) "Not " else ""
+                e.presentation.text = "Mark$count as ${not}Viewed (Space)"
+                e.presentation.isEnabled = changes.isNotEmpty()
             }
-        })
-        PopupHandler.installPopupMenu(fileList, DefaultActionGroup(
-            action("Show Diff", AllIcons.Actions.Diff) { open() },
-            action("Mark as Viewed or Not (Space)", AllIcons.Actions.Checked) { toggle() },
-            action("Open Local File", AllIcons.Actions.EditSource) {
+            override fun actionPerformed(e: AnActionEvent) = files.toggleViewed()
+        }
+        files.install(::open, DefaultActionGroup(
+            action("Show Diff", AllIcons.Actions.Diff, { files.single() != null }) { open() },
+            mark,
+            action("Open Local File", AllIcons.Actions.EditSource, { files.single() != null }) {
                 val p = pr ?: return@action
-                selected()?.let { openLocal(project, p.repo, it.path, 1) }
+                files.single()?.let { openLocal(project, p.repo, it.path, 1) }
             },
-            action("Comment on File", AllIcons.General.Balloon) { commentFile() },
+            action("Comment on File", AllIcons.General.Balloon, { files.single() != null }) { commentFile() },
             *webActions {
                 val p = pr ?: return@webActions null
-                selected()?.let { WebLinks.current().pullRequestFile(p.repo, p.id, it.path) }
+                files.single()?.let { WebLinks.current().pullRequestFile(p.repo, p.id, it.path) }
             },
-        ), "AdoReview.Files")
+        ))
     }
 
     private fun setUpThreads() {
@@ -431,7 +406,7 @@ class PrDetail(private val project: Project, private val refreshInbox: () -> Uni
 
     private fun commentFile() {
         val r = review ?: return
-        val change = fileList.selectedValue ?: return
+        val change = files.single() ?: return
         val text = askText(project, "Comment on ${change.path}") ?: return
         r.update("Posting comment") { createThread(r.pr, storeMentions(text, r.people()), r.iteration, change) }
     }

@@ -75,8 +75,12 @@ class Review(
 
     fun isViewed(change: Change) = memory.viewed[change.path] == version(change)
 
-    fun setViewed(change: Change, viewed: Boolean) {
-        if (viewed) memory.viewed[change.path] = version(change) else memory.viewed.remove(change.path)
+    fun setViewed(change: Change, viewed: Boolean) = setViewed(listOf(change), viewed)
+
+    fun setViewed(changes: List<Change>, viewed: Boolean) {
+        for (change in changes) {
+            if (viewed) memory.viewed[change.path] = version(change) else memory.viewed.remove(change.path)
+        }
         saved()
     }
 
