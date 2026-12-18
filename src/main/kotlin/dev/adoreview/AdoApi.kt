@@ -92,6 +92,8 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
     fun closedPullRequests(repo: RepoRef, status: String): List<PullRequest> =
         call("GET", "${git(repo)}/pullrequests?searchCriteria.status=$status&\$top=50").objects("value").map { toPr(repo, it) }
 
+    internal fun pullRequestOf(repo: RepoRef, o: JsonObject) = toPr(repo, o)
+
     private fun toPr(repo: RepoRef, o: JsonObject) = PullRequest(
         repo, o.int("pullRequestId"), o.str("title"), o.str("description"), o.obj("createdBy")?.str("displayName").orEmpty(),
         o.str("sourceRefName"), o.str("targetRefName"), o.get("isDraft")?.asBoolean == true,

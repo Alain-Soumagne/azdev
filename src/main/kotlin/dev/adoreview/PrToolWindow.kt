@@ -28,7 +28,7 @@ import javax.swing.event.DocumentEvent
 class PrToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = PrPanel(project)
-        listOf("Pull Requests" to panel, "Work Items" to WorkItemsPanel(project), "Pipelines" to PipelinesPanel(project),
+        listOf("Pull Requests" to panel, "Activity" to ActivityPanel(project), "Pipelines" to PipelinesPanel(project),
             "Tags" to TagsPanel(project, toolWindow.disposable))
             .forEach { (name, view) ->
                 val content = ContentFactory.getInstance().createContent(view, name, false)
