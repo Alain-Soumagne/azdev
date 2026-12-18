@@ -36,19 +36,19 @@ private sealed interface ActivityRow
 private data class DayRow(val day: LocalDate, val commits: Int, val comments: Int) : ActivityRow
 private data class ItemRow(val item: Activity) : ActivityRow
 
-private const val ALL_PROJECTS = "All projects"
-
-/** My commits and comments of the last weeks, in every project: the raw material of a timesheet. */
+/** My commits and comments of the last weeks, in the projects ticked on the left: the raw material of a timesheet. */
 class ActivityPanel(private val project: Project) : JPanel(BorderLayout()) {
     private val model = CollectionListModel<ActivityRow>()
     private val list = JBList(model)
-    private val projectBox = ComboBox<String>()
+    private val projects = com.intellij.ui.CheckBoxList<String>()
+    private val reloadTimer = javax.swing.Timer(700) { load() }.apply { isRepeats = false }
     private val weeksBox = ComboBox(arrayOf(1, 2, 3, 4))
     private val search = SearchTextField(false)
     private var all: List<Activity> = emptyList()
     private var shown: List<Activity> = emptyList()
     private var loaded = false
     private var filling = false
+    private var prepared = false
     private var request = 0
     private val kinds = mutableSetOf(ActivityKind.COMMIT, ActivityKind.COMMENT)
 
@@ -59,15 +59,29 @@ class ActivityPanel(private val project: Project) : JPanel(BorderLayout()) {
     }
 
     init {
-        weeksBox.selectedItem = 3
+        weeksBox.selectedItem = 2
         weeksBox.renderer = com.intellij.ui.dsl.listCellRenderer.textListCellRenderer("") { "Last $it week${if (it == 1) "" else "s"}" }
-        projectBox.addItem(ALL_PROJECTS)
         search.textEditor.emptyText.text = "Search"
         search.preferredSize = Dimension(JBUI.scale(180), search.preferredSize.height)
         search.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) = filter()
         })
-        projectBox.addActionListener { if (!filling) filter() }
+        projects.addMouseListener(object : java.awt.event.MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) = popup(e)
+            override fun mouseReleased(e: MouseEvent) = popup(e)
+            private fun popup(e: MouseEvent) {
+                if (!e.isPopupTrigger) return
+                val index = projects.locationToIndex(e.point).takeIf { it >= 0 } ?: return
+                val name = projects.getItemAt(index) ?: return
+                val pin = pinned().any { it.equals(name, true) }
+                val menu = com.intellij.openapi.ui.popup.JBPopupFactory.getInstance().createActionGroupPopup(null,
+                    DefaultActionGroup(action(if (pin) "Unpin" else "Pin to Top", AllIcons.General.Pin_tab) { togglePin(name) }),
+                    com.intellij.ide.DataManager.getInstance().getDataContext(projects),
+                    com.intellij.openapi.ui.popup.JBPopupFactory.ActionSelectionAid.SPEEDSEARCH, false)
+                menu.show(com.intellij.ui.awt.RelativePoint(e))
+            }
+        })
+        projects.setCheckBoxListListener { _, _ -> if (!filling) { saveSelection(); reloadTimer.restart() } }
         weeksBox.addActionListener { if (loaded) load() }
 
         list.emptyText.text = "Loading..."
@@ -116,15 +130,24 @@ class ActivityPanel(private val project: Project) : JPanel(BorderLayout()) {
 
         val bar = JPanel(BorderLayout()).apply {
             border = JBUI.Borders.empty(3, 8)
-            add(row(weeksBox, projectBox, search), BorderLayout.WEST)
+            add(row(weeksBox, search), BorderLayout.WEST)
             add(toolbar(this@ActivityPanel, kindToggle(ActivityKind.COMMIT), kindToggle(ActivityKind.COMMENT),
                 copyDay, action("Copy as CSV", AllIcons.FileTypes.Text, { shown.isNotEmpty() }) { copy(activityCsv(shown)) },
                 action("Refresh", AllIcons.Actions.Refresh) { load() }), BorderLayout.EAST)
         }
         add(bar, BorderLayout.NORTH)
-        add(JBScrollPane(list).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
+        val side = JPanel(BorderLayout()).apply {
+            add(com.intellij.ui.components.JBLabel("Projects").apply {
+                foreground = com.intellij.util.ui.UIUtil.getContextHelpForeground(); border = JBUI.Borders.empty(6, 8, 4, 8)
+            }, BorderLayout.NORTH)
+            add(JBScrollPane(projects).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
+        }
+        add(com.intellij.ui.OnePixelSplitter(false, "adoreview.activity.side", 0.22f).apply {
+            firstComponent = side
+            secondComponent = JBScrollPane(list).apply { border = JBUI.Borders.empty() }
+        }, BorderLayout.CENTER)
         addHierarchyListener {
-            if (it.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && isShowing && !loaded) load()
+            if (it.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && isShowing && !loaded) prepare()
         }
     }
 
@@ -159,28 +182,93 @@ class ActivityPanel(private val project: Project) : JPanel(BorderLayout()) {
         return true
     }
 
+    /** Lists the server's projects once, ticks the saved ones (the open project by default), then loads. */
+    private fun prepare() {
+        loaded = true
+        list.emptyText.text = "Loading..."
+        background(project, "Listing projects", {
+            val own = GitRemotes.detect(project).keys.map { it.project }.distinct()
+            own to AdoApi.current().repositories().map { it.project }.distinct()
+        }, failed = { list.emptyText.text = "Loading failed, see the notification"; loaded = false }) { (own, onServer) ->
+            ownNames = own
+            serverNames = (own + onServer).distinctBy { it.lowercase() }
+            val saved = AdoSettings.get().state.activityProjects.map { it.lowercase() }
+            fillProjects((saved.ifEmpty { own.map { it.lowercase() } }).toSet())
+            prepared = true
+            load()
+        }
+    }
+
+    private var ownNames: List<String> = emptyList()
+    private var serverNames: List<String> = emptyList()
+
+    private fun pinned() = AdoSettings.get().state.pinnedProjects
+
+    /** Pinned projects first, then the open project, then the others; [ticked] are lower-case names. */
+    private fun fillProjects(ticked: Set<String>) {
+        fun isPinned(n: String) = pinned().any { it.equals(n, true) }
+        fun isOwn(n: String) = ownNames.any { it.equals(n, true) }
+        val ordered = serverNames.sortedWith(compareBy({ if (isPinned(it)) 0 else if (isOwn(it)) 1 else 2 }, { it.lowercase() }))
+        filling = true
+        projects.clear()
+        ordered.forEach { n ->
+            val text = (if (isPinned(n)) "\u2605 " else "") + n + if (isOwn(n)) "  (open project)" else ""
+            projects.addItem(n, text, n.lowercase() in ticked)
+        }
+        filling = false
+    }
+
+    private fun togglePin(name: String) {
+        val state = AdoSettings.get().state
+        if (!state.pinnedProjects.removeIf { it.equals(name, true) }) state.pinnedProjects.add(name)
+        fillProjects(ticked().map { it.lowercase() }.toSet())
+    }
+
+    private fun ticked(): List<String> = (0 until projects.itemsCount).mapNotNull { i ->
+        projects.getItemAt(i)?.takeIf { projects.isItemSelected(i) }
+    }
+
+    private fun saveSelection() {
+        AdoSettings.get().state.activityProjects = ticked().toMutableList()
+    }
+
     private fun load() {
+        if (!prepared) return
         loaded = true
         val id = ++request
+        val chosen = ticked()
         val since = Instant.now().minus(Duration.ofDays(7L * (weeksBox.selectedItem as Int)))
+        all = emptyList()
         model.removeAll()
+        if (chosen.isEmpty()) {
+            list.emptyText.text = "Tick at least one project on the left"
+            return
+        }
         list.emptyText.text = "Loading..."
+        com.intellij.openapi.diagnostic.Logger.getInstance("dev.adoreview.Activity").info("My activity: loading ${chosen.size} projects since $since")
+        val setStatus = { text: String ->
+            com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
+                if (id == request && model.isEmpty) list.emptyText.text = "Loading: $text"
+            }
+        }
         background(project, "Loading my activity", {
             val identities = localIdentities()
-            AdoApi.current().myActivity(identities, since)
+            val api = AdoApi.current()
+            val (workers, closer) = AdoApi.parallel(6)
+            try {
+                api.myActivity(identities, since, workers = workers, projects = chosen) { text ->
+                    com.intellij.openapi.progress.ProgressManager.getInstance().progressIndicator?.text = text
+                    setStatus(text)
+                }
+            } finally {
+                closer.close()
+            }
         }, failed = { if (id == request) list.emptyText.text = "Loading failed, see the notification" }) { result ->
             if (id != request) return@background
             all = result.items
             if (result.failures > 0) notify(project,
                 "My activity: ${result.failures} repositor${if (result.failures > 1) "ies or pull requests" else "y or pull request"} could not be read, the list may be incomplete.",
                 com.intellij.notification.NotificationType.WARNING)
-            val keep = projectBox.selectedItem as String?
-            filling = true
-            projectBox.removeAllItems()
-            projectBox.addItem(ALL_PROJECTS)
-            all.map { it.repo.project }.distinct().sorted().forEach(projectBox::addItem)
-            projectBox.selectedItem = keep?.takeIf { k -> (0 until projectBox.itemCount).any { projectBox.getItemAt(it) == k } } ?: ALL_PROJECTS
-            filling = false
             filter()
         }
     }
@@ -193,10 +281,9 @@ class ActivityPanel(private val project: Project) : JPanel(BorderLayout()) {
     }
 
     private fun filter() {
-        val chosen = (projectBox.selectedItem as String?)?.takeIf { it != ALL_PROJECTS }
         val words = search.text.trim().lowercase().split(' ').filter { it.isNotEmpty() }
         shown = all.filter {
-            it.kind in kinds && (chosen == null || it.repo.project == chosen) &&
+            it.kind in kinds &&
                     words.all { w -> w in "${it.repo} ${it.reference} ${it.text}".lowercase() }
         }
         val rows = mutableListOf<ActivityRow>()
@@ -205,6 +292,6 @@ class ActivityPanel(private val project: Project) : JPanel(BorderLayout()) {
             items.forEach { rows += ItemRow(it) }
         }
         model.replaceAll(rows)
-        list.emptyText.text = if (all.isEmpty()) "No commit or comment of yours in this period" else "Nothing matches the filters"
+        list.emptyText.text = if (all.isEmpty()) "No commit or comment of yours in this period, in the chosen repositories" else "Nothing matches the filters"
     }
 }

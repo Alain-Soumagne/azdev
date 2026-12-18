@@ -77,6 +77,11 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
         return if (r.body.isBlank()) JsonObject() else JsonParser.parseString(r.body).asJsonObject
     }
 
+    /** Every enabled repository of the collection, all projects. */
+    fun repositories(): List<RepoRef> = call("GET", "$base/_apis/git/repositories").objects("value")
+        .filter { it.get("isDisabled")?.asBoolean != true }
+        .mapNotNull { r -> r.obj("project")?.str("name")?.let { RepoRef(it, r.str("name")) } }
+
     fun activePullRequests(repo: RepoRef): List<PullRequest> {
         val all = mutableListOf<PullRequest>()
         do {
@@ -281,6 +286,18 @@ class AdoApi(collectionUrl: String, private val transport: (method: String, url:
             clients[background]?.session?.close()
             val session = AdoSession(URI(url), mode, user, password)
             return AdoApi(url, session::send).also { clients[background] = Client(key, it, session) }
+        }
+
+        /** [count] extra independent connections for parallel reads, plus a closer for them. */
+        @Synchronized
+        fun parallel(count: Int): Pair<List<AdoApi>, AutoCloseable> {
+            val settings = AdoSettings.get()
+            val url = settings.state.collectionUrl.trim().trimEnd('/')
+            if (url.isEmpty()) throw AdoException("Set the collection URL in Settings > Tools > Azure DevOps Server.")
+            val mode = settings.mode
+            val password = if (mode == AuthMode.NTLM_CREDENTIALS) settings.password else ""
+            val sessions = List(count) { AdoSession(URI(url), mode, settings.state.userName, password) }
+            return sessions.map { s -> AdoApi(url, s::send) } to AutoCloseable { sessions.forEach { it.close() } }
         }
 
         @Synchronized

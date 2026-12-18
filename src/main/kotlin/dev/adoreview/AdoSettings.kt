@@ -26,6 +26,10 @@ class AdoSettings : PersistentStateComponent<AdoSettings.State> {
         var userName: String = ""
         var refreshMinutes: Int = 3
         var recloseComments: Boolean = true
+        /** Projects searched by My Activity; empty means the open project only. */
+        var activityProjects: MutableList<String> = mutableListOf()
+        /** Favourite projects, listed first in My Activity. */
+        var pinnedProjects: MutableList<String> = mutableListOf()
     }
 
     private var state = State()

@@ -45,6 +45,24 @@ class ActivityTest {
     }
 
     @Test
+    fun parallelConnectionsGiveTheSameResultAndReportProgress() {
+        val steps = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val workers = List(4) { api(server) }
+        val result = api(server).myActivity(emptyList(), since, WebLinks(collection), workers) { steps += it }
+        assertEquals(listOf("Null here?", "Fix paging"), result.items.map { it.text.substringAfter(": ") })
+        assertTrue(steps.first().startsWith("listing repositories"))
+        assertTrue(steps.last().startsWith("done"))
+    }
+
+    @Test
+    fun searchesOnlyTheChosenProjects() {
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val result = api { asked += it; server(it) }.myActivity(emptyList(), since, WebLinks(collection), projects = listOf("beta"))
+        assertEquals(emptyList<Activity>(), result.items)
+        assertTrue(asked.none { "/Alpha/" in it })
+    }
+
+    @Test
     fun countsWhatCouldNotBeRead() {
         val result = api { if ("/Beta/_apis/git/pullrequests" in it) error("boom") else server(it) }.myActivity(emptyList(), since, WebLinks(collection))
         assertEquals(1, result.failures)
